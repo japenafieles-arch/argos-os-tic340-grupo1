@@ -15,6 +15,8 @@ ArgosOS/
 │   ├── kernel.c      Arranque, usuarios y shell de comandos
 │   ├── ui.c          Menú Fácil y explorador de archivos
 │   ├── fs.c          Sistema de archivos TIC340FS
+│   ├── tuberia.c     Tubería | de la consola (Mejora 5)
+│   ├── recordatorio.c Recordatorios en segundo plano (Mejora 4)
 │   ├── ata.c         Driver de disco ATA
 │   ├── mem.c         Gestión de memoria
 │   ├── proc.c        Procesos y planificador
@@ -60,6 +62,19 @@ make SCHOLAR_HOST=mi-servidor.com SCHOLAR_PORT=8080
 ```
 
 Haz `make clean` al cambiar de host para que `scholar.c` se vuelva a compilar.
+
+## Mejoras basadas en las clases (diciembre 2026)
+
+Cada mejora está en su propio commit (`git log`) y el código lleva
+comentarios "Mejora N" para ubicarla.
+
+| Mejora | Clase | Archivos | Cómo probarla |
+|---|---|---|---|
+| 1. Teclado por interrupción IRQ1 con cola circular | 11 (E/S e interrupciones) | teclado.c, reloj.c | `kbd irq` |
+| 2. Esc como señal para cortar comandos largos | 17 (señales) | teclado.c, kernel.c, net.c, monitor.c | `sleep 20` y pulsar Esc |
+| 3. Guardado con bit sucio y autoguardado | 10 (bit D), 12 (archivos) | fs.c | `guardar`, `autoguardado` |
+| 4. Recordatorios en segundo plano con la IRQ0 | 13 y 14 (procesos, timer) | recordatorio.c, proc.c, reloj.c | `recordar 30s Hola` y `ps` |
+| 5. Tubería `\|` en la consola | 17 (pipes) | tuberia.c, kernel.c | `ls \| buscar txt \| contar` |
 
 ## Historial
 

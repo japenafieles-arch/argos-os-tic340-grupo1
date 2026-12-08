@@ -1750,6 +1750,7 @@ static void ejecutar_buffer_script(const char *nombre, const char *buf, int len)
         ejecutadas++;
     }
 
+    if (teclado_senal_recibida()) abortado = 1;   /* Esc durante la última línea */
     teclado_senal_desarmar();
     if (abortado) {
         kset_color(0x0E);

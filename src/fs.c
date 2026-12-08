@@ -741,7 +741,7 @@ int fs_edit(const char *nombre) {
         kprint(nombre);
         kprint("' guardado en RAM (");
         kprint_dec(nodos[i].tam);
-        kprint(" bytes). Usa 'save' para persistir en disco.\n");
+        kprint(" bytes). Se guardará solo en disco (autoguardado).\n");
     } else {
         if (recien_creado) {
             nodos[i].tipo = NODO_LIBRE;
