@@ -2,6 +2,7 @@
 #include "fs.h"
 #include "mem.h"
 #include "teclado.h"
+#include "tuberia.h"
 #include "reloj.h"
 #include "proc.h"
 #include "audit.h"
@@ -623,6 +624,8 @@ static void kscroll(void) {
 }
 
 void kputc(char c) {
+    /* Mejora 5: si hay una tubería activa, la salida va al buffer, no a la pantalla */
+    if (tuberia_capturando()) { tuberia_putc(c); return; }
     if (c == '\n') { cx = 0; cy++; }
     else if (c == '\b') {
         if (cx > 0) cx--;
@@ -1534,7 +1537,7 @@ static void mostrar_ayuda(void) {
     ayuda_linea("find / stat / df", "Busca texto, ficha de inodo (stat) o espacio (df)");
     ayuda_linea("chmod <modo> <nom>", "Cambia permisos (solo Administrador)");
     ayuda_linea("rma / rme <nombre>", "Elimina archivo (rma) o directorio vacío (rme)");
-    ayuda_linea("save", "Guarda el sistema de archivos en el disco ATA");
+    ayuda_linea("save / autoguardado", "Guarda solo lo modificado; autoguardado [on|off|s]");
     ayuda_linea("date [tz] / uptime", "Reloj real CMOS/RTC y tics del timer PIT (IRQ0)");
     ayuda_linea("ps / proc demo", "Tabla PCB (ps [pcb <id>]) y cambio de contexto real");
     ayuda_linea("sched [q] [ll,r..]", "Diagrama de Gantt y métricas FCFS, SJF y RR");
@@ -1545,6 +1548,7 @@ static void mostrar_ayuda(void) {
     ayuda_linea("kbd / tema / clip", "Teclado, tema visual (argos/claro/retro) y clip");
     ayuda_linea("top / sysinfo / log", "Monitor en vivo (top), resumen y auditoría");
     ayuda_linea("run / echo / sleep", "Scripts .arg (run demo|<arch>), echo y pausa");
+    ayuda_linea("cmd | filtro", "Tubería: buscar, contar, primeras, ultimas, ordenar, guardar");
     ayuda_linea("calc / agenda / timer", "Calculadora, calendario con tareas y Pomodoro");
     ayuda_linea("juegos / snake / 2048", "Juegos: Snake, 2048 y Ahorcado (ahorcado)");
     ayuda_linea("menu / archivos / salir", "Menú Fácil, Explorador, cerrar sesión o apagar");
@@ -1821,7 +1825,15 @@ void kernel_ejecutar_script_ui(const char *nombre) {
     teclado_getkey();
 }
 
+static void ejecutar_comando_simple(const char *linea_in);
+
+/* Mejora 5: si la línea tiene "|" se ejecuta como tubería. */
 static void ejecutar_comando(const char *linea_in) {
+    if (tuberia_hay(linea_in)) tuberia_ejecutar(linea_in, ejecutar_comando_simple);
+    else ejecutar_comando_simple(linea_in);
+}
+
+static void ejecutar_comando_simple(const char *linea_in) {
     char linea[128];
     int li = 0;
     while (linea_in[li] && li < 127) { linea[li] = linea_in[li]; li++; }
