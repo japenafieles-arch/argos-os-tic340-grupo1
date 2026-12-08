@@ -5,6 +5,8 @@
  *  - Teclas muertas (tildes ´ y dieresis ¨), teclado numerico (NumLock), AltGr, Ctrl, Shift
  *  - Edicion completa de linea: Flechas Izq/Der, Inicio/Fin, Supr, Seleccion Shift+Flechas
  *  - Portapapeles global del SO: Ctrl+C (copiar), Ctrl+X (cortar), Ctrl+V (pegar), Ctrl+A (todo)
+ *  - Mejora 1 (Clase 11): el teclado ya no se lee por sondeo. La IRQ1 (vector 33)
+ *    guarda cada scancode en un buffer circular y teclado_poll_key() lo saca de ahi.
  */
 #include <stdint.h>
 #include "teclado.h"
@@ -111,6 +113,81 @@ static int saltar_e1  = 0;
 static int dead_key   = 0;
 static int layout_actual = KBD_LATAM;
 
+/* =====================================================================
+ * Mejora 1 (Clase 11: E/S e interrupciones / Clase 17: el buffer del
+ * teclado es "un pipe en pequeño").
+ *
+ * Antes: teclado_poll_key() preguntaba al controlador 8042 (puerto 0x64)
+ * en un bucle (sondeo / polling). Si el sistema estaba ocupado, las teclas
+ * se podian perder.
+ *
+ * Ahora: el controlador avisa con la IRQ1 (vector 33). El manejador
+ * teclado_irq() lee el scancode del puerto 0x60 y lo guarda en una COLA
+ * CIRCULAR. El resto del sistema saca los scancodes de esa cola.
+ *
+ *   productor  : teclado_irq()      (solo escribe kbd_fin)
+ *   consumidor : kbd_sacar()        (solo escribe kbd_ini)
+ *
+ * Como hay un solo productor y un solo consumidor, y cada uno modifica
+ * un indice distinto, no hace falta desactivar interrupciones.
+ *   cola vacia : kbd_ini == kbd_fin
+ *   cola llena : (kbd_fin + 1) % KBD_BUF_TAM == kbd_ini
+ * ===================================================================== */
+#define KBD_BUF_TAM 128
+
+static volatile uint8_t  kbd_buf[KBD_BUF_TAM];
+static volatile uint32_t kbd_ini = 0;          /* siguiente scancode a leer   */
+static volatile uint32_t kbd_fin = 0;          /* siguiente hueco a escribir  */
+static volatile int      kbd_irq_activa = 0;   /* 1 = ya llegan por IRQ1      */
+static volatile uint32_t kbd_irq_total  = 0;   /* veces que entro la IRQ1     */
+static volatile uint32_t kbd_perdidas   = 0;   /* scancodes con la cola llena */
+static volatile uint32_t kbd_max_uso    = 0;   /* mayor ocupacion observada   */
+
+/* Manejador de la IRQ1. Lo llama irq_manejador() (reloj.c) con vector 33. */
+void teclado_irq(void) {
+    uint8_t estado = inb(0x64);
+    if (!(estado & 0x01)) return;      /* no hay dato en el puerto 0x60 */
+    uint8_t sc = inb(0x60);            /* leerlo tambien "apaga" el aviso */
+    if (estado & 0x20) return;         /* era un dato del raton: se ignora */
+
+    kbd_irq_total++;
+
+    uint32_t sig = (kbd_fin + 1) % KBD_BUF_TAM;
+    if (sig == kbd_ini) {              /* cola llena: se descarta */
+        kbd_perdidas++;
+        return;
+    }
+    kbd_buf[kbd_fin] = sc;
+    kbd_fin = sig;
+
+    uint32_t uso = (kbd_fin + KBD_BUF_TAM - kbd_ini) % KBD_BUF_TAM;
+    if (uso > kbd_max_uso) kbd_max_uso = uso;
+}
+
+/* Lo llama reloj_init() justo despues de habilitar la IRQ1 en el PIC. */
+void teclado_activar_irq(void) {
+    kbd_irq_activa = 1;
+}
+
+/* Saca un scancode de la cola. Devuelve 1 si habia uno, 0 si estaba vacia.
+ * Si la IRQ1 aun no esta activa (arranque temprano) se usa el sondeo antiguo. */
+static int kbd_sacar(uint8_t *sc) {
+    if (!kbd_irq_activa) {
+        while (1) {
+            uint8_t estado = inb(0x64);
+            if (!(estado & 0x01)) return 0;
+            uint8_t dato = inb(0x60);
+            if (estado & 0x20) continue;   /* dato del raton */
+            *sc = dato;
+            return 1;
+        }
+    }
+    if (kbd_ini == kbd_fin) return 0;      /* cola vacia */
+    *sc = kbd_buf[kbd_ini];
+    kbd_ini = (kbd_ini + 1) % KBD_BUF_TAM;
+    return 1;
+}
+
 /* Historial de comandos */
 static char historial[HIST_MAX][CMD_MAX];
 static int hist_total = 0;
@@ -121,6 +198,7 @@ static int  clip_len = 0;
 
 extern void kputc(char c);
 extern void kprint(const char *s);
+extern void kprint_dec(uint32_t v);
 extern void kset_color(uint8_t c);
 extern void kclear(void);
 extern void kget_cursor(int *x, int *y);
@@ -302,12 +380,8 @@ static int traducir_numpad(uint8_t sc, int shift) {
 
 int teclado_poll_key(void) {
     while (1) {
-        uint8_t estado = inb(0x64);
-        if (!(estado & 0x01)) {
-            return 0;
-        }
-        uint8_t sc = inb(0x60);
-        if (estado & 0x20) continue; /* dato del raton */
+        uint8_t sc;
+        if (!kbd_sacar(&sc)) return 0;   /* Mejora 1: sale de la cola de la IRQ1 */
 
         if (saltar_e1 > 0) { saltar_e1--; continue; }
         if (sc == 0xE1) { saltar_e1 = 2; continue; }
@@ -642,6 +716,22 @@ void teclado_cmd_kbd(const char *args) {
         kset_color(0x07); kprint("Shift+Flechas (sel) | Ctrl+A | Ctrl+C | Ctrl+X | Ctrl+V\n");
         kset_color(0x08); kprint("  Tildes LATAM : tecla ´ (junto a P) + vocal -> á é í ó ú | AltGr+Q -> @\n");
         kset_color(0x07);
+        kprint("  Más detalle  : kbd irq  (interrupciones del teclado)\n");
+        return;
+    }
+    if (t_scmp(args, "irq") == 0) {
+        /* Mejora 1: estado de la IRQ1 y de la cola circular */
+        uint32_t uso = (kbd_fin + KBD_BUF_TAM - kbd_ini) % KBD_BUF_TAM;
+        kset_color(0x0D); kprint("=== Teclado por interrupción (IRQ1) ===\n");
+        kset_color(0x0B); kprint("  Modo           : ");
+        kset_color(0x0F); kprint(kbd_irq_activa ? "IRQ1 -> vector 33 -> cola circular\n"
+                                                 : "sondeo del puerto 0x64 (IRQ1 inactiva)\n");
+        kset_color(0x0B); kprint("  IRQ1 recibidas : "); kset_color(0x0F); kprint_dec(kbd_irq_total); kprint("\n");
+        kset_color(0x0B); kprint("  Cola           : "); kset_color(0x0F); kprint_dec(uso);
+        kprint(" en espera de "); kprint_dec(KBD_BUF_TAM - 1); kprint(" (máximo usado: ");
+        kprint_dec(kbd_max_uso); kprint(")\n");
+        kset_color(0x0B); kprint("  Perdidas       : "); kset_color(0x0F); kprint_dec(kbd_perdidas); kprint("\n");
+        kset_color(0x07);
         return;
     }
     if (t_scmp(args, "latam") == 0) {
@@ -657,6 +747,6 @@ void teclado_cmd_kbd(const char *args) {
         kernel_guardar_prefs();
         kprint("Teclado configurado en: "); kprint(teclado_layout_nombre()); kprint("\n");
     } else {
-        kprint("Uso: kbd [latam | es | us]\n");
+        kprint("Uso: kbd [latam | es | us | irq]\n");
     }
 }

@@ -2,6 +2,7 @@
  * Modulo 1: Reloj hardware (CMOS/RTC) + Temporizador PIT en IRQ0 (vector 32)
  */
 #include "reloj.h"
+#include "teclado.h"
 
 #define PIC1_CMD   0x20
 #define PIC1_DATA  0x21
@@ -175,7 +176,9 @@ static void pic_init(void) {
     outb(PIC1_DATA, 0x01); io_wait();
     outb(PIC2_DATA, 0x01); io_wait();
 
-    outb(PIC1_DATA, 0xFE); io_wait();
+    /* Mascara del PIC maestro: bit = 1 bloquea esa IRQ.
+     * 0xFC = 1111 1100 -> quedan habilitadas IRQ0 (timer) e IRQ1 (teclado). */
+    outb(PIC1_DATA, 0xFC); io_wait();
     outb(PIC2_DATA, 0xFF); io_wait();
 }
 
@@ -201,6 +204,7 @@ void reloj_init(void) {
     reloj_leer_rtc(&fh);
     pic_init();
     pit_init(PIT_HZ);
+    teclado_activar_irq();   /* Mejora 1: desde aqui el teclado llega por IRQ1 */
     irq_encendido = 1;
     __asm__ volatile("sti");
 }
@@ -229,6 +233,11 @@ void irq_manejador(irq_regs_t *r) {
             outb(PIC1_CMD, PIC_EOI);
             return;
         }
+    }
+
+    if (vec == 33) {
+        /* Mejora 1 (Clase 11): IRQ1 = teclado. Guarda el scancode en la cola. */
+        teclado_irq();
     }
 
     if (vec == 32) {
