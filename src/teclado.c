@@ -143,6 +143,51 @@ static volatile uint32_t kbd_irq_total  = 0;   /* veces que entro la IRQ1     */
 static volatile uint32_t kbd_perdidas   = 0;   /* scancodes con la cola llena */
 static volatile uint32_t kbd_max_uso    = 0;   /* mayor ocupacion observada   */
 
+/* =====================================================================
+ * Mejora 2 (Clase 17: señales). La tecla Esc como "señal" para cortar
+ * un comando largo, como Ctrl+C en Linux (en ARGOS Ctrl+C es "copiar").
+ *
+ * Un comando largo (sleep, ping, un script, una descarga) "arma" la señal
+ * al empezar y la "desarma" al terminar. Mientras esta armada, si llega Esc
+ * por la IRQ1, el manejador NO la mete en la cola: solo levanta la bandera
+ * senal_esc. El comando revisa la bandera cuando le conviene y termina.
+ *
+ * Ventaja frente a leer teclas para buscar Esc: las demas teclas que el
+ * usuario escribe mientras espera se quedan en la cola y no se pierden.
+ *
+ * senal_nivel cuenta cuantos comandos anidados la tienen armada (un script
+ * que ejecuta "sleep"), para que la bandera llegue tambien al script.
+ * Si el comando pide una tecla con teclado_getkey() (por ejemplo el editor
+ * dentro de un script), Esc vuelve a ser una tecla normal mientras espera.
+ * ===================================================================== */
+static volatile int senal_nivel     = 0;   /* > 0: hay un comando cancelable */
+static volatile int senal_esc       = 0;   /* 1: el usuario pulso Esc         */
+static volatile int esperando_tecla = 0;   /* 1: alguien espera una tecla     */
+static volatile uint32_t senales_total = 0;
+
+void teclado_senal_armar(void) {
+    if (senal_nivel == 0) senal_esc = 0;
+    senal_nivel++;
+}
+
+void teclado_senal_desarmar(void) {
+    if (senal_nivel > 0) senal_nivel--;
+    if (senal_nivel == 0) senal_esc = 0;
+}
+
+int teclado_senal_recibida(void) {
+    return senal_esc;
+}
+
+/* Devuelve 1 si el scancode es la señal Esc y la atiende (no va a la cola). */
+static int kbd_es_senal(uint8_t sc) {
+    if (sc != 0x01) return 0;                 /* 0x01 = Esc pulsada */
+    if (senal_nivel == 0 || esperando_tecla) return 0;
+    senal_esc = 1;
+    senales_total++;
+    return 1;
+}
+
 /* Manejador de la IRQ1. Lo llama irq_manejador() (reloj.c) con vector 33. */
 void teclado_irq(void) {
     uint8_t estado = inb(0x64);
@@ -151,6 +196,8 @@ void teclado_irq(void) {
     if (estado & 0x20) return;         /* era un dato del raton: se ignora */
 
     kbd_irq_total++;
+
+    if (kbd_es_senal(sc)) return;      /* Mejora 2: Esc = señal de cancelar */
 
     uint32_t sig = (kbd_fin + 1) % KBD_BUF_TAM;
     if (sig == kbd_ini) {              /* cola llena: se descarta */
@@ -508,9 +555,10 @@ int teclado_poll_key(void) {
 }
 
 int teclado_getkey(void) {
+    esperando_tecla = 1;   /* Mejora 2: mientras se espera tecla, Esc es tecla */
     while (1) {
         int k = teclado_poll_key();
-        if (k != 0) return k;
+        if (k != 0) { esperando_tecla = 0; return k; }
         reloj_hlt();
     }
 }
@@ -731,6 +779,8 @@ void teclado_cmd_kbd(const char *args) {
         kprint(" en espera de "); kprint_dec(KBD_BUF_TAM - 1); kprint(" (máximo usado: ");
         kprint_dec(kbd_max_uso); kprint(")\n");
         kset_color(0x0B); kprint("  Perdidas       : "); kset_color(0x0F); kprint_dec(kbd_perdidas); kprint("\n");
+        kset_color(0x0B); kprint("  Señales Esc    : "); kset_color(0x0F); kprint_dec(senales_total);
+        kprint(" (comandos cortados con Esc)\n");
         kset_color(0x07);
         return;
     }

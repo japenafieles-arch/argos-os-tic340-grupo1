@@ -46,6 +46,11 @@ void teclado_hist_clear(void);
 void teclado_irq(void);
 void teclado_activar_irq(void);
 
+/* Mejora 2: Esc como señal para cancelar comandos largos */
+void teclado_senal_armar(void);
+void teclado_senal_desarmar(void);
+int  teclado_senal_recibida(void);
+
 void        teclado_set_layout(int layout);
 int         teclado_get_layout(void);
 const char *teclado_layout_nombre(void);

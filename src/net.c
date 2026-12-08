@@ -887,6 +887,7 @@ int net_http_get_ex(const char *host, uint16_t port, const char *ruta, char *out
     int prev_len = 0;
     int cancelado = 0;
     int reenvio_req = 0;
+    if (cancel_esc) teclado_senal_armar();   /* Mejora 2: Esc corta la descarga */
     while (reloj_ticks() - t0 < 1500) {
         net_poll();
         if (tcp_user_len != prev_len) {
@@ -905,12 +906,10 @@ int net_http_get_ex(const char *host, uint16_t port, const char *ruta, char *out
             tcp_snd_nxt = saved_nxt;
             reenvio_req = 1;
         }
-        if (cancel_esc) {
-            int k = teclado_poll_key();
-            if (k == KEY_ESC || k == 'q' || k == 'Q') { cancelado = 1; break; }
-        }
+        if (cancel_esc && teclado_senal_recibida()) { cancelado = 1; break; }  /* Mejora 2 */
         reloj_hlt();
     }
+    if (cancel_esc) teclado_senal_desarmar();
 
     if (!tcp_cerrado) {
         tcp_enviar_seg(TCP_FIN | TCP_ACK, 0, 0);
@@ -1050,9 +1049,11 @@ void net_cmd_ping(const char *args) {
     kprint("PING "); kprint(args); kprint(" ("); net_imprimir_ip(dst_ip); kprint(") 32 bytes de datos:\n");
 
     int recibidos = 0;
+    int enviados = 0;
     uint16_t pid = (uint16_t)(0x3400u + (reloj_ticks() & 0xFFu));
 
-    for (uint16_t seq = 1; seq <= 4; seq++) {
+    teclado_senal_armar();              /* Mejora 2: Esc corta el ping */
+    for (uint16_t seq = 1; seq <= 4 && !teclado_senal_recibida(); seq++) {
         uint8_t pkt[sizeof(icmp_hdr_t) + 32];
         icmp_hdr_t *ic = (icmp_hdr_t *)pkt;
         ic->tipo = 8; /* Echo Request */
@@ -1070,6 +1071,7 @@ void net_cmd_ping(const char *args) {
         ping_recibido = 0;
 
         uint32_t t_env = reloj_ticks();
+        enviados++;
         if (ip_enviar(dst_ip, IP_ICMP, pkt, (uint16_t)sizeof(pkt)) != 0) {
             ping_esperando = 0;
             kset_color(0x0C); kprint("  Error enviando paquete (ARP/red).\n");
@@ -1079,7 +1081,7 @@ void net_cmd_ping(const char *args) {
 
         while (reloj_ticks() - t_env < 150) {
             net_poll();
-            if (ping_recibido) break;
+            if (ping_recibido || teclado_senal_recibida()) break;
             reloj_hlt();
         }
         ping_esperando = 0;
@@ -1101,18 +1103,24 @@ void net_cmd_ping(const char *args) {
 
         if (seq < 4) {
             uint32_t tw = reloj_ticks();
-            while (reloj_ticks() - tw < 50) {
+            while (reloj_ticks() - tw < 50 && !teclado_senal_recibida()) {
                 net_poll();
                 reloj_hlt();
             }
         }
     }
 
+    if (teclado_senal_recibida()) {
+        kset_color(0x0E); kprint("  (ping cancelado con Esc)\n");
+    }
+    teclado_senal_desarmar();
+
+    if (enviados == 0) enviados = 1;
     kset_color(0x0B); kprint("Estadísticas: ");
-    kset_color(0x07); kprint("4 enviados, ");
+    kset_color(0x07); kprint_dec((uint32_t)enviados); kprint(" enviados, ");
     kset_color(recibidos > 0 ? 0x0A : 0x0C); kprint_dec((uint32_t)recibidos);
     kset_color(0x07); kprint(" recibidos (");
-    kprint_dec((uint32_t)(((4 - recibidos) * 100) / 4));
+    kprint_dec((uint32_t)(((enviados - recibidos) * 100) / enviados));
     kprint("% perdidos)\n");
 }
 

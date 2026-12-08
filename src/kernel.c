@@ -1671,14 +1671,15 @@ static void cmd_sleep(const char *arg) {
     }
     uint32_t meta = seg * PIT_HZ;
     uint32_t t0 = reloj_ticks();
+    teclado_senal_armar();              /* Mejora 2: Esc corta la pausa */
     while ((reloj_ticks() - t0) < meta) {
-        int k = teclado_poll_key();
-        if (k == KEY_ESC) {
-            kset_color(0x0E); kprint("(pausa cancelada por usuario)\n"); kset_color(0x07);
-            return;
+        if (teclado_senal_recibida()) {
+            kset_color(0x0E); kprint("(pausa cancelada con Esc)\n"); kset_color(0x07);
+            break;
         }
         reloj_hlt();
     }
+    teclado_senal_desarmar();
 }
 
 static void ejecutar_buffer_script(const char *nombre, const char *buf, int len) {
@@ -1689,7 +1690,9 @@ static void ejecutar_buffer_script(const char *nombre, const char *buf, int len)
 
     kset_color(0x0D);
     kprint("=== Ejecutando script: "); kprint(nombre); kprint(" ===\n");
+    kset_color(0x08); kprint("(Esc para detenerlo)\n");
     kset_color(0x07);
+    teclado_senal_armar();              /* Mejora 2 */
 
     while (i < len) {
         int j = i;
@@ -1709,7 +1712,7 @@ static void ejecutar_buffer_script(const char *nombre, const char *buf, int len)
 
         if (cmd_ln[0] == '\0' || cmd_ln[0] == '#') continue;
 
-        if (teclado_poll_key() == KEY_ESC) {
+        if (teclado_senal_recibida()) {   /* Mejora 2: Esc detiene el script */
             abortado = 1;
             break;
         }
@@ -1736,6 +1739,7 @@ static void ejecutar_buffer_script(const char *nombre, const char *buf, int len)
         ejecutadas++;
     }
 
+    teclado_senal_desarmar();
     if (abortado) {
         kset_color(0x0E);
         kprint("=== Script interrumpido con ESC tras ");

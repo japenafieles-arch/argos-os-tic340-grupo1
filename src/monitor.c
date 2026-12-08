@@ -201,6 +201,7 @@ static uint32_t ejecutar_test_cpu(void) {
     uint32_t t0 = reloj_ticks();
     uint32_t primos = 0;
     uint32_t n = 2;
+    teclado_senal_armar();              /* Mejora 2: Esc corta la prueba */
     while ((reloj_ticks() - t0) < 110u) {
         int es_p = 1;
         for (uint32_t d = 2; d * d <= n; d++) {
@@ -209,8 +210,9 @@ static uint32_t ejecutar_test_cpu(void) {
         if (es_p) primos++;
         n++;
         if (n > 25000u) n = 2;
-        if (teclado_poll_key() == KEY_ESC) break;
+        if (teclado_senal_recibida()) break;
     }
+    teclado_senal_desarmar();
     return primos;
 }
 
