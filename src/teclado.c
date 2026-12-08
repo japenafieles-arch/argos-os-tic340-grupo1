@@ -253,6 +253,7 @@ extern void krender_linea_input(int *start_x, int *start_y, const char *buf,
                                 int len, int cur, int sel_a, int sel_b, int *prev_len);
 extern void kernel_imprimir_prompt(void);
 extern int  shell_autocompletar(char *destino, int *len, int *cur, int max_len);
+extern void fs_autoguardado_tick(void);
 extern void kernel_guardar_prefs(void);
 
 static int t_slen(const char *s) {
@@ -559,6 +560,7 @@ int teclado_getkey(void) {
     while (1) {
         int k = teclado_poll_key();
         if (k != 0) { esperando_tecla = 0; return k; }
+        fs_autoguardado_tick();   /* Mejora 3: guardar solo mientras se espera */
         reloj_hlt();
     }
 }

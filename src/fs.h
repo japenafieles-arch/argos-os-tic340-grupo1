@@ -96,4 +96,8 @@ int  fs_tiene_prefs_guardadas(void);
 void fs_obtener_prefs(uint8_t *kbd, int8_t *tz, uint8_t *tema);
 int  fs_guardar_prefs(uint8_t kbd, int8_t tz, uint8_t tema);
 
+/* Mejora 3: guardado con bit sucio y autoguardado */
+void fs_autoguardado_tick(void);
+void fs_cmd_autoguardado(const char *args);
+
 #endif

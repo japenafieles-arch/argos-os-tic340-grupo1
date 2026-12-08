@@ -2,6 +2,7 @@
 #include "ata.h"
 #include "teclado.h"
 #include "audit.h"
+#include "reloj.h"
 
 #define FS_VERSION_V2    2
 #define FS_MAX_NODOS_V1  64
@@ -40,6 +41,33 @@ static uint8_t  pref_kbd_mem = 0;
 static int8_t   pref_tz_mem = 0;
 static uint8_t  pref_tema_mem = 0;
 static int      prefs_cargadas = 0;
+/* =====================================================================
+ * Mejora 3 (Clase 10: bit D "sucio" de la tabla de páginas / Clase 12:
+ * sistemas de archivos).
+ *
+ * En la memoria virtual, el bit D (dirty) dice si una página se escribió:
+ * solo las páginas sucias se copian al disco antes de sacarlas de la RAM.
+ * Aquí se aplica la misma idea a TIC340FS: cada nodo tiene su "bit sucio".
+ * Al guardar solo se escriben los sectores de los nodos modificados,
+ * en vez de los ~1000 sectores de la tabla completa.
+ *
+ * Además hay AUTOGUARDADO: mientras el sistema espera una tecla, si hay
+ * cambios sin guardar y pasó el intervalo, se guardan solos.
+ * ===================================================================== */
+static uint8_t  nodo_sucio[MAX_NODOS];      /* 1 = cambió desde el último guardado */
+static uint32_t ult_nodos_escritos   = 0;   /* estadísticas del último guardado */
+static uint32_t ult_sectores_escritos = 0;
+static int      autoguardado_on  = 1;       /* activado por defecto */
+static uint32_t autoguardado_seg = 60;      /* intervalo en segundos */
+static uint32_t t_ultimo_guardado = 0;      /* uptime (s) del último guardado */
+static uint32_t autoguardados_total = 0;
+static int      autoguardado_error = 0;     /* 1 = falló: no reintentar solo */
+
+static void marcar_sucio(int i) {
+    if (i >= 0 && i < MAX_NODOS) nodo_sucio[i] = 1;
+    fs_dirty = 1;
+}
+
 static char     edit_buf[MAX_DATOS];
 static uint8_t  sec_buf[512];
 
@@ -267,6 +295,7 @@ int fs_init(void) {
     int r = fs_load();
     fs_disco_st = r;
     fs_dirty = fs_migrado_v1 ? 1 : 0;
+    for (int i = 0; i < MAX_NODOS; i++) nodo_sucio[i] = 0;   /* Mejora 3 */
     if (r != 0) {
         for (int i = 0; i < MAX_NODOS; i++) nodos[i].tipo = NODO_LIBRE;
     }
@@ -392,7 +421,7 @@ int fs_mkdir(const char *nombre) {
     nodos[i].tam = 0;
     nodos[i].permisos = 0755;
     scpy(nodos[i].nombre, nombre, MAX_NOMBRE);
-    fs_dirty = 1;
+    marcar_sucio(i);
     return i;
 }
 
@@ -413,7 +442,7 @@ int fs_touch(const char *nombre) {
     nodos[i].permisos = 0644;
     scpy(nodos[i].nombre, nombre, MAX_NOMBRE);
     nodos[i].datos[0] = '\0';
-    fs_dirty = 1;
+    marcar_sucio(i);
     return i;
 }
 
@@ -430,7 +459,7 @@ int fs_write(const char *nombre, const char *contenido) {
     }
     scpy(nodos[i].datos, contenido, MAX_DATOS);
     nodos[i].tam = (uint32_t)slen(nodos[i].datos);
-    fs_dirty = 1;
+    marcar_sucio(i);
     return 0;
 }
 
@@ -706,7 +735,7 @@ int fs_edit(const char *nombre) {
     } else if (guardar) {
         scpy(nodos[i].datos, edit_buf, MAX_DATOS);
         nodos[i].tam = (uint32_t)slen(nodos[i].datos);
-        fs_dirty = 1;
+        marcar_sucio(i);
         audit_registrar(LOG_INFO, kernel_usuario_corto(), "EDITAR", nombre);
         kprint("Archivo '");
         kprint(nombre);
@@ -748,7 +777,7 @@ int fs_chmod(const char *modo_str, const char *nombre) {
     uint16_t g = (uint16_t)(modo_str[1] - '0');
     uint16_t o = (uint16_t)(modo_str[2] - '0');
     nodos[i].permisos = (uint16_t)((u << 6) | (g << 3) | o);
-    fs_dirty = 1;
+    marcar_sucio(i);
     {
         char det[40]; int p = 0;
         for (int k = 0; k < 3 && p < 38; k++) det[p++] = modo_str[k];
@@ -853,7 +882,7 @@ int fs_cp(const char *origen, const char *destino) {
 
     scpy(nodos[dst].datos, nodos[src].datos, MAX_DATOS);
     nodos[dst].tam = nodos[src].tam;
-    fs_dirty = 1;
+    marcar_sucio(dst);
 
     kprint("Copiado: ");
     imprimir_ruta_nodo((int16_t)src);
@@ -926,7 +955,7 @@ int fs_mv(const char *origen, const char *destino) {
             return -1;
         }
         nodos[src].padre = dir_dest;
-        fs_dirty = 1;
+        marcar_sucio(src);
         kprint("Movido a: ");
         imprimir_ruta_nodo((int16_t)src);
         kprint("\n");
@@ -935,7 +964,7 @@ int fs_mv(const char *origen, const char *destino) {
 
     if (!nombre_valido(destino)) return -1;
     scpy(nodos[src].nombre, destino, MAX_NOMBRE);
-    fs_dirty = 1;
+    marcar_sucio(src);
     kprint("Renombrado: '"); kprint(origen); kprint("' -> '"); kprint(destino); kprint("'\n");
     return 0;
 }
@@ -1211,7 +1240,7 @@ int fs_rma(const char *nombre) {
     }
     nodos[i].tipo = NODO_LIBRE;
     nodos[i].padre = -1;
-    fs_dirty = 1;
+    marcar_sucio(i);
     audit_registrar(LOG_WARN, kernel_usuario_corto(), "ELIM_ARCH", nombre);
     kprint("Archivo '");
     kprint(nombre);
@@ -1245,7 +1274,7 @@ int fs_rme(const char *nombre) {
     }
     nodos[i].tipo = NODO_LIBRE;
     nodos[i].padre = -1;
-    fs_dirty = 1;
+    marcar_sucio(i);
     audit_registrar(LOG_WARN, kernel_usuario_corto(), "ELIM_DIR", nombre);
     kprint("Directorio '");
     kprint(nombre);
@@ -1268,22 +1297,57 @@ static void llenar_superbloque_v2(uint32_t cksum) {
     sb->pref_validas = PREFS_MAGIC;
 }
 
-static int escribir_fs_completo(const char **err_out) {
-    uint32_t cksum = calc_checksum();
+/* Escribe en disco un sector de la tabla de nodos (sector s, LBA 2 + s). */
+static int escribir_sector_nodos(uint32_t s) {
     const uint8_t *src = (const uint8_t *)nodos;
     uint32_t total = sizeof(nodos);
+    for (int b = 0; b < 512; b++) sec_buf[b] = 0;
+    uint32_t offset = s * 512u;
+    uint32_t copiar = (total - offset < 512u) ? (total - offset) : 512u;
+    for (uint32_t b = 0; b < copiar; b++) sec_buf[b] = src[offset + b];
+    return ata_write_sector_raw(2u + s, sec_buf);
+}
+
+/* Guarda TIC340FS en el disco.
+ * Si el disco ya tiene una copia válida, solo escribe los sectores de los
+ * nodos sucios (Mejora 3). Si no (disco nuevo o migrado), escribe todo. */
+static int escribir_fs_completo(const char **err_out) {
+    uint32_t cksum = calc_checksum();
+    uint32_t total = sizeof(nodos);
     uint32_t sectores = (total + 511u) / 512u;
+    int disco_al_dia = (fs_disco_st == 0 && !fs_migrado_v1);
+    uint32_t escritos = 0, nodos_esc = 0;
 
     /* Escribir primero la tabla de nodos y por ultimo el superbloque (actualizacion mas segura) */
-    for (uint32_t s = 0; s < sectores; s++) {
-        for (int b = 0; b < 512; b++) sec_buf[b] = 0;
-        uint32_t offset = s * 512u;
-        uint32_t copiar = (total - offset < 512u) ? (total - offset) : 512u;
-        for (uint32_t b = 0; b < copiar; b++) sec_buf[b] = src[offset + b];
-        if (ata_write_sector_raw(2u + s, sec_buf) != 0) {
-            if (s == 0) fs_disco_st = -2;
-            if (err_out) *err_out = (s == 0) ? "No se detectó disco ATA en VirtualBox" : "Error escribiendo datos en disco ATA";
-            return -1;
+    if (!disco_al_dia) {
+        for (uint32_t s = 0; s < sectores; s++) {
+            if (escribir_sector_nodos(s) != 0) {
+                if (s == 0) fs_disco_st = -2;
+                if (err_out) *err_out = (s == 0) ? "No se detectó disco ATA en VirtualBox" : "Error escribiendo datos en disco ATA";
+                return -1;
+            }
+        }
+        escritos = sectores;
+        for (int i = 0; i < MAX_NODOS; i++) if (nodos[i].tipo != NODO_LIBRE || nodo_sucio[i]) nodos_esc++;
+    } else {
+        /* Un nodo ocupa sizeof(nodo_t) bytes y puede caer en varios sectores:
+         * del byte i*tam hasta (i+1)*tam - 1. Los nodos van en orden, así que
+         * basta recordar el último sector escrito para no repetirlo. */
+        uint32_t ultimo = 0xFFFFFFFFu;
+        for (int i = 0; i < MAX_NODOS; i++) {
+            if (!nodo_sucio[i]) continue;
+            nodos_esc++;
+            uint32_t ini = ((uint32_t)i * sizeof(nodo_t)) / 512u;
+            uint32_t fin = ((uint32_t)(i + 1) * sizeof(nodo_t) - 1u) / 512u;
+            for (uint32_t s = ini; s <= fin; s++) {
+                if (s == ultimo) continue;
+                if (escribir_sector_nodos(s) != 0) {
+                    if (err_out) *err_out = "Error escribiendo datos en disco ATA";
+                    return -1;
+                }
+                ultimo = s;
+                escritos++;
+            }
         }
     }
 
@@ -1293,12 +1357,73 @@ static int escribir_fs_completo(const char **err_out) {
         return -1;
     }
 
+    for (int i = 0; i < MAX_NODOS; i++) nodo_sucio[i] = 0;   /* todo limpio */
+    ult_nodos_escritos = nodos_esc;
+    ult_sectores_escritos = escritos + 1u;                    /* + superbloque */
+    t_ultimo_guardado = reloj_uptime_seg();
+    autoguardado_error = 0;
+
     checksum_disco = cksum;
     fs_disco_st = 0;
     fs_migrado_v1 = 0;
     fs_dirty = 0;
     prefs_cargadas = 1;
     return 0;
+}
+
+/* Mejora 3: lo llama teclado_getkey() mientras espera una tecla.
+ * Ese momento es seguro: ninguna operación del FS está a medias. */
+void fs_autoguardado_tick(void) {
+    if (!autoguardado_on || !fs_dirty || autoguardado_error) return;
+    if (rol_actual == ROL_INVITADO || fs_disco_st == -2) return;
+    if (reloj_uptime_seg() - t_ultimo_guardado < autoguardado_seg) return;
+    const char *err = 0;
+    if (escribir_fs_completo(&err) == 0) {
+        autoguardados_total++;
+        audit_registrar(LOG_OK, kernel_usuario_corto(), "AUTOGUARDADO", "Cambios guardados solos");
+    } else {
+        autoguardado_error = 1;
+    }
+}
+
+/* Comando: autoguardado [on | off | <segundos>] */
+void fs_cmd_autoguardado(const char *args) {
+    while (*args == ' ') args++;
+    if (scmp(args, "on") == 0) autoguardado_on = 1;
+    else if (scmp(args, "off") == 0) autoguardado_on = 0;
+    else if (*args >= '0' && *args <= '9') {
+        uint32_t v = 0;
+        while (*args >= '0' && *args <= '9') { v = v * 10u + (uint32_t)(*args - '0'); args++; }
+        if (*args != '\0' || v < 10u || v > 3600u) {
+            kprint("Error: el intervalo debe estar entre 10 y 3600 segundos.\n");
+            return;
+        }
+        autoguardado_seg = v;
+        autoguardado_on = 1;
+    } else if (*args != '\0') {
+        kprint("Uso: autoguardado [on | off | <segundos>]\n");
+        return;
+    }
+    int sucios = 0;
+    for (int i = 0; i < MAX_NODOS; i++) if (nodo_sucio[i]) sucios++;
+    uint32_t total_sec = ((uint32_t)sizeof(nodos) + 511u) / 512u + 1u;
+
+    kset_color(0x0D); kprint("=== Guardado inteligente (bit sucio) ===\n");
+    kset_color(0x0B); kprint("  Autoguardado      : ");
+    kset_color(0x0F);
+    if (autoguardado_on) { kprint("activado, cada "); kprint_dec(autoguardado_seg); kprint(" s\n"); }
+    else kprint("desactivado\n");
+    kset_color(0x0B); kprint("  Nodos sucios ahora: ");
+    kset_color(0x0F); kprint_dec((uint32_t)sucios); kprint(" de "); kprint_dec(MAX_NODOS); kprint("\n");
+    kset_color(0x0B); kprint("  Último guardado   : ");
+    kset_color(0x0F); kprint_dec(ult_nodos_escritos); kprint(" nodo(s), ");
+    kprint_dec(ult_sectores_escritos); kprint(" sector(es) de "); kprint_dec(total_sec); kprint(" posibles\n");
+    kset_color(0x0B); kprint("  Autoguardados     : ");
+    kset_color(0x0F); kprint_dec(autoguardados_total); kprint("\n");
+    if (autoguardado_error) {
+        kset_color(0x0C); kprint("  Aviso: el último autoguardado falló. Usa 'guardar' para reintentar.\n");
+    }
+    kset_color(0x07);
 }
 
 int fs_save(void) {
@@ -1309,7 +1434,10 @@ int fs_save(void) {
         return -1;
     }
     audit_registrar(LOG_OK, kernel_usuario_corto(), "SAVE_ATA", "TIC340FS v2 persistido en disco");
-    kprint("TIC340FS v2 (128 nodos x 4 KB) guardado en disco ATA correctamente.\n");
+    kprint("Guardado en disco: ");
+    kprint_dec(ult_nodos_escritos); kprint(" nodo(s) con cambios, ");
+    kprint_dec(ult_sectores_escritos); kprint(" de ");
+    kprint_dec(((uint32_t)sizeof(nodos) + 511u) / 512u + 1u); kprint(" sectores escritos.\n");
     return 0;
 }
 
@@ -1361,7 +1489,7 @@ int fs_guardar_silencioso(const char *nombre, const char *contenido, const char 
     }
     scpy(nodos[idx].datos, contenido, MAX_DATOS);
     nodos[idx].tam = (uint32_t)slen(nodos[idx].datos);
-    fs_dirty = 1;
+    marcar_sucio(idx);
     audit_registrar(LOG_OK, kernel_usuario_corto(), "SCHOLAR_SAVE", nombre);
     return 0;
 }
@@ -1458,7 +1586,7 @@ int fs_mkdir_silencioso(const char *nombre, const char **err_out) {
     nodos[i].tam = 0;
     nodos[i].permisos = 0755;
     scpy(nodos[i].nombre, nombre, MAX_NOMBRE);
-    fs_dirty = 1;
+    marcar_sucio(i);
     return i;
 }
 
@@ -1499,7 +1627,7 @@ int fs_eliminar_silencioso(const char *nombre, const char **err_out) {
     }
     nodos[i].tipo = NODO_LIBRE;
     nodos[i].padre = -1;
-    fs_dirty = 1;
+    marcar_sucio(i);
     return 0;
 }
 
@@ -1567,7 +1695,7 @@ int fs_renombrar_silencioso(const char *origen, const char *nuevo_nombre, const 
         return -1;
     }
     scpy(nodos[src].nombre, nuevo_nombre, MAX_NOMBRE);
-    fs_dirty = 1;
+    marcar_sucio(src);
     audit_registrar(LOG_INFO, kernel_usuario_corto(), "RENOMBRAR", nuevo_nombre);
     return 0;
 }
@@ -1652,7 +1780,7 @@ int fs_copiar_silencioso(const char *origen, const char *destino, const char **e
     }
     scpy(nodos[dst].datos, nodos[src].datos, MAX_DATOS);
     nodos[dst].tam = nodos[src].tam;
-    fs_dirty = 1;
+    marcar_sucio(dst);
     audit_registrar(LOG_INFO, kernel_usuario_corto(), "COPIAR", nombre_final);
     return 0;
 }
@@ -1709,7 +1837,7 @@ int fs_mover_silencioso(const char *origen, const char *destino, const char **er
     }
 
     nodos[src].padre = dir_dest;
-    fs_dirty = 1;
+    marcar_sucio(src);
     audit_registrar(LOG_INFO, kernel_usuario_corto(), "MOVER", nodos[src].nombre);
     return 0;
 }
@@ -1812,6 +1940,6 @@ int fs_guardar_raiz_archivo(const char *nombre, const char *contenido, const cha
     }
     scpy(nodos[idx].datos, contenido, MAX_DATOS);
     nodos[idx].tam = (uint32_t)slen(nodos[idx].datos);
-    fs_dirty = 1;
+    marcar_sucio(idx);
     return 0;
 }

@@ -997,7 +997,7 @@ void kernel_imprimir_prompt(void) {
 
 /* ==================== AUTOCOMPLETADO CON TAB ==================== */
 static const char * const lista_comandos[] = {
-    "2048", "agenda", "ahorcado", "apagar", "apps", "archivos", "ayuda",
+    "2048", "agenda", "ahorcado", "apagar", "apps", "archivos", "autoguardado", "ayuda",
     "buscar", "calc", "calculadora", "calendario", "cat", "cd", "chmod",
     "clear", "clip", "cp", "cronometro", "culebrita", "date", "df", "dns",
     "echo", "edit", "ejecutar", "find", "guardar", "help", "hora", "http",
@@ -1911,6 +1911,7 @@ static void ejecutar_comando(const char *linea_in) {
     else if (igual(cmd, "2048")) { juegos_2048(); kclear(); }
     else if (igual(cmd, "ahorcado")) { juegos_ahorcado(); kclear(); }
     else if (igual(cmd, "save") || igual(cmd, "guardar")) fs_save();
+    else if (igual(cmd, "autoguardado") || igual(cmd, "autosave")) fs_cmd_autoguardado(arg);
     else if (igual(cmd, "date") || igual(cmd, "hora")) reloj_cmd_date(arg);
     else if (igual(cmd, "uptime")) reloj_cmd_uptime();
     else if (igual(cmd, "ps")) proc_cmd_ps(arg);
