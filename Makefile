@@ -1,0 +1,108 @@
+# ==========================================================================
+#  ARGOS - Sistema Operativo
+#  Makefile: compila el kernel (kernel.elf) y la imagen arrancable (ISO)
+#
+#  Uso rápido:
+#    make                 -> compila kernel e ISO (pasarela en modo "auto")
+#    make kernel          -> solo build/kernel.elf
+#    make run             -> arranca la ISO en QEMU
+#    make windows         -> copia la ISO y la pasarela a C:\Users\Public (WSL)
+#    make clean           -> borra todo lo compilado
+#
+#  Pasarela académica en la nube (igual que "bash argos_os_colegios.sh HOST PUERTO"):
+#    make clean && make SCHOLAR_HOST=argos-scholar-tuusuario.fly.dev
+#    make clean && make SCHOLAR_HOST=mi-servidor.com SCHOLAR_PORT=8080
+#
+#  Requisitos (Ubuntu / WSL):
+#    sudo apt install -y build-essential gcc-multilib grub-pc-bin grub-common xorriso mtools
+# ==========================================================================
+
+# --- Carpetas ---------------------------------------------------------------
+SRC_DIR   := src
+BUILD_DIR := build
+ISO_DIR   := $(BUILD_DIR)/isodir
+
+# --- Herramientas -----------------------------------------------------------
+CC  := gcc
+AS  := as
+LD  := ld
+
+# Mismas opciones que usaban los scripts .sh
+CFLAGS  := -m32 -ffreestanding -fno-pie -fno-pic -fno-stack-protector \
+           -fno-tree-loop-distribute-patterns -O2 -Wall -Wextra
+ASFLAGS := --32
+LDFLAGS := -m elf_i386 -T linker.ld
+
+# --- Pasarela académica (scholar / YouTube) ---------------------------------
+# Si se indica un host y no un puerto, se usa el puerto 80 (como en el .sh).
+SCHOLAR_HOST ?= auto
+ifeq ($(SCHOLAR_HOST),auto)
+SCHOLAR_PORT ?= 8080
+else
+SCHOLAR_PORT ?= 80
+endif
+
+# --- Archivos ---------------------------------------------------------------
+# El orden es el mismo que en el comando "ld" original.
+ASM_SRCS := boot.s cpu.s
+C_SRCS   := reloj.c proc.c audit.c pci.c e1000.c net.c scholar.c youtube.c \
+            monitor.c apps.c juegos.c ui.c teclado.c ata.c fs.c mem.c kernel.c
+
+OBJS := $(addprefix $(BUILD_DIR)/,$(ASM_SRCS:.s=.o) $(C_SRCS:.c=.o))
+
+KERNEL := $(BUILD_DIR)/kernel.elf
+ISO    := $(BUILD_DIR)/argos_os.iso
+
+# --- Reglas -----------------------------------------------------------------
+.PHONY: all kernel iso run windows clean
+
+all: iso
+
+kernel: $(KERNEL)
+
+iso: $(ISO)
+
+# Enlazar todos los objetos en el kernel
+$(KERNEL): $(OBJS) linker.ld
+	$(LD) $(LDFLAGS) -o $@ $(OBJS)
+
+# Ensamblador (.s -> .o)
+$(BUILD_DIR)/%.o: $(SRC_DIR)/%.s | $(BUILD_DIR)
+	$(AS) $(ASFLAGS) $< -o $@
+
+# C (.c -> .o). -MMD genera un .d para recompilar si cambia un .h
+$(BUILD_DIR)/%.o: $(SRC_DIR)/%.c | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -MMD -MP -c $< -o $@
+
+# scholar.c recibe el host y puerto de la pasarela
+$(BUILD_DIR)/scholar.o: $(SRC_DIR)/scholar.c | $(BUILD_DIR)
+	@echo "Configurando pasarela académica: $(SCHOLAR_HOST):$(SCHOLAR_PORT)"
+	$(CC) $(CFLAGS) -MMD -MP -DSCHOLAR_DEFAULT_HOST=\"$(SCHOLAR_HOST)\" \
+	    -DSCHOLAR_DEFAULT_PORT=$(SCHOLAR_PORT) -c $< -o $@
+
+# Imagen ISO arrancable con GRUB
+$(ISO): $(KERNEL) boot/grub/grub.cfg
+	mkdir -p $(ISO_DIR)/boot/grub
+	cp $(KERNEL) $(ISO_DIR)/boot/kernel.elf
+	cp boot/grub/grub.cfg $(ISO_DIR)/boot/grub/grub.cfg
+	grub-mkrescue -o $@ $(ISO_DIR)
+	@echo "Listo: $(ISO)"
+
+$(BUILD_DIR):
+	mkdir -p $(BUILD_DIR)
+
+# Probar en QEMU (tarjeta e1000 para la red)
+run: $(ISO)
+	qemu-system-i386 -cdrom $(ISO) -m 256M -nic user,model=e1000
+
+# Copiar a Windows cuando se compila desde WSL
+windows: $(ISO)
+	cp $(ISO) /mnt/c/Users/Public/argos_os.iso
+	mkdir -p /mnt/c/Users/Public/argos_nube
+	cp nube/argos_scholar_gateway.py nube/Dockerfile nube/fly.toml /mnt/c/Users/Public/argos_nube/
+	@echo "Copiado a Windows: C:\\Users\\Public\\argos_os.iso"
+
+clean:
+	rm -rf $(BUILD_DIR)
+
+-include $(OBJS:.o=.d)
