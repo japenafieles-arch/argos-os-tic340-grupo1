@@ -104,6 +104,39 @@ void proc_init(void) {
     registrar_pcb(4, 4, 1, PROC_BLOQ,  2, sp,         (uint32_t)proc_init,   "tic340fs");
 }
 
+/* =====================================================================
+ * Mejora 4 (Clases 13 y 14): procesos de fondo.
+ * Los recordatorios ocupan las posiciones 8..15 de la tabla de PCB.
+ * No tienen pila propia ni cambio de contexto: su "trabajo" lo hace la
+ * IRQ0. Solo se usa el PCB para mostrar su estado real en "ps":
+ *   Bloqueado (esperando el timer) -> Listo (le llegó la hora) -> Terminado
+ * ===================================================================== */
+#define FONDO_PRIMER_SLOT 8
+static uint32_t siguiente_pid_fondo = 100;
+
+int proc_fondo_crear(const char *nombre) {
+    for (int i = FONDO_PRIMER_SLOT; i < MAX_PROCS; i++) {
+        if (pcbs[i].estado == PROC_LIBRE) {
+            registrar_pcb(i, siguiente_pid_fondo++, 3 /* padre: shell */, PROC_NUEVO,
+                          3, 0, (uint32_t)proc_fondo_crear, nombre);
+            return i;
+        }
+    }
+    return -1;
+}
+
+void proc_fondo_estado(int slot, uint8_t estado) {
+    if (slot < FONDO_PRIMER_SLOT || slot >= MAX_PROCS) return;
+    if (pcbs[slot].estado == PROC_LIBRE) return;
+    pcbs[slot].estado = estado;
+    pcbs[slot].cambios_ctx++;
+}
+
+void proc_fondo_liberar(int slot) {
+    if (slot < FONDO_PRIMER_SLOT || slot >= MAX_PROCS) return;
+    pcbs[slot].estado = PROC_LIBRE;
+}
+
 uint32_t proc_activos(void) {
     uint32_t n = 0;
     for (int i = 0; i < MAX_PROCS; i++) {
@@ -199,8 +232,11 @@ void proc_cmd_ps(const char *args) {
         pcb_t *p = &pcbs[i];
 
         kset_color(C_DATO);
-        kprint(" "); kprint_dec(p->pid);
-        if (p->pid < 10) kprint("   "); else kprint("  ");
+        /* PID alineado a 3 cifras (los procesos de fondo usan PID >= 100) */
+        if (p->pid < 100) kprint(" ");
+        kprint_dec(p->pid);
+        if (p->pid < 10) kprint("  "); else kprint(" ");
+        kprint(" ");
         kset_color(C_NORMAL);
         kprint(" "); kprint_dec(p->ppid);
         if (p->ppid < 10) kprint("    "); else kprint("   ");

@@ -2,7 +2,7 @@
 #define PROC_H
 #include <stdint.h>
 
-#define MAX_PROCS  10
+#define MAX_PROCS  16   /* Mejora 4: antes 10; 8..15 para procesos de fondo */
 
 #define PROC_LIBRE 0
 #define PROC_NUEVO 1
@@ -30,5 +30,10 @@ void proc_cmd_demo(void);
 void proc_cmd_sched(const char *args);
 uint32_t proc_activos(void);
 int      proc_obtener_snapshot(pcb_t *out, int max_out);
+
+/* Mejora 4: procesos de fondo (recordatorios) */
+int  proc_fondo_crear(const char *nombre);
+void proc_fondo_estado(int slot, uint8_t estado);
+void proc_fondo_liberar(int slot);
 
 #endif

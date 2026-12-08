@@ -3,6 +3,7 @@
 #include "mem.h"
 #include "teclado.h"
 #include "tuberia.h"
+#include "recordatorio.h"
 #include "reloj.h"
 #include "proc.h"
 #include "audit.h"
@@ -330,6 +331,11 @@ static void vga_dibujar_caja(int x0, int y0, int ancho, int alto, uint8_t color_
             vga[y * COLS + x] = (uint16_t)((col << 8) | ch);
         }
     }
+}
+
+/* Mejora 4: 1 si se puede dibujar en la pantalla de texto (no suspendida). */
+int kernel_pantalla_texto_ok(void) {
+    return !modo_suspendido && !modo_video_dac;
 }
 
 void kdibujar_reloj_barra(uint8_t h, uint8_t m, uint8_t s) {
@@ -1006,7 +1012,7 @@ static const char * const lista_comandos[] = {
     "echo", "edit", "ejecutar", "find", "guardar", "help", "hora", "http",
     "inicio", "juegos", "kbd", "limpiar", "log", "logo", "logout", "ls",
     "mem", "menu", "mkdir", "monitor", "mv", "net", "ping", "pomodoro",
-    "proc", "ps", "pwd", "reboot", "reiniciar", "rendimiento", "rma", "rme", "run",
+    "proc", "ps", "pwd", "reboot", "recordar", "recordatorios", "reiniciar", "rendimiento", "rma", "rme", "run",
     "save", "sched", "scholar", "sh", "shutdown", "sleep", "snake", "stat",
     "suspend", "suspender", "sysinfo", "tareas", "teclado", "tema", "timer",
     "top", "touch", "tree", "uptime", "users", "usuarios", "whoami", "write",
@@ -1550,6 +1556,7 @@ static void mostrar_ayuda(void) {
     ayuda_linea("run / echo / sleep", "Scripts .arg (run demo|<arch>), echo y pausa");
     ayuda_linea("cmd | filtro", "Tubería: buscar, contar, primeras, ultimas, ordenar, guardar");
     ayuda_linea("calc / agenda / timer", "Calculadora, calendario con tareas y Pomodoro");
+    ayuda_linea("recordar <min> <txt>", "Aviso en segundo plano (recordar 30s ..., recordatorios)");
     ayuda_linea("juegos / snake / 2048", "Juegos: Snake, 2048 y Ahorcado (ahorcado)");
     ayuda_linea("menu / archivos / salir", "Menú Fácil, Explorador, cerrar sesión o apagar");
     kset_color(0x08);
@@ -1924,6 +1931,7 @@ static void ejecutar_comando_simple(const char *linea_in) {
     else if (igual(cmd, "ahorcado")) { juegos_ahorcado(); kclear(); }
     else if (igual(cmd, "save") || igual(cmd, "guardar")) fs_save();
     else if (igual(cmd, "autoguardado") || igual(cmd, "autosave")) fs_cmd_autoguardado(arg);
+    else if (igual(cmd, "recordar") || igual(cmd, "recordatorios") || igual(cmd, "alarma")) recordatorio_cmd(arg);
     else if (igual(cmd, "date") || igual(cmd, "hora")) reloj_cmd_date(arg);
     else if (igual(cmd, "uptime")) reloj_cmd_uptime();
     else if (igual(cmd, "ps")) proc_cmd_ps(arg);
@@ -1980,6 +1988,7 @@ void kernel_main(uint32_t magic, uint32_t mbi_dir) {
     gdt_init();
     idt_init();
     paginacion_init(ram_kb);
+    recordatorio_init();   /* Mejora 4: antes de que arranque la IRQ0 */
     reloj_init();
     proc_init();
     audit_init();
@@ -2005,6 +2014,7 @@ void kernel_main(uint32_t magic, uint32_t mbi_dir) {
 
     char linea[128];
     while (1) {
+        recordatorio_mostrar_pendientes();   /* Mejora 4 */
         kernel_imprimir_prompt();
         teclado_readline(linea, sizeof(linea));
         ejecutar_comando(linea);

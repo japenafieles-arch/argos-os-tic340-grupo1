@@ -3,6 +3,7 @@
  */
 #include "reloj.h"
 #include "teclado.h"
+#include "recordatorio.h"
 
 #define PIC1_CMD   0x20
 #define PIC1_DATA  0x21
@@ -274,6 +275,7 @@ void irq_manejador(irq_regs_t *r) {
                 }
             }
             kdibujar_reloj_barra(barra_h, barra_m, barra_s);
+            recordatorio_tick_segundo(uptime_segundos);   /* Mejora 4 */
         }
     }
 
