@@ -63,6 +63,27 @@ make SCHOLAR_HOST=mi-servidor.com SCHOLAR_PORT=8080
 
 Haz `make clean` al cambiar de host para que `scholar.c` se vuelva a compilar.
 
+## Conexión a Internet (Google Académico y YouTube)
+
+ARGOS no tiene HTTPS, así que entra a Google Académico y YouTube a través de
+una **pasarela** (`nube/argos_scholar_gateway.py`) que traduce HTTP a HTTPS.
+Sin la pasarela encendida, *Verificar conexión* muestra "Sin respuesta".
+
+**Opción A – pasarela en tu PC (modo `auto`, por defecto):**
+
+1. `make windows` (copia la ISO y la carpeta `argos_nube` a `C:\Users\Public`).
+2. En Windows, doble clic en `C:\Users\Public\argos_nube\iniciar_pasarela.bat`
+   y dejar la ventana abierta (necesita Python 3).
+3. La VM debe tener la red en **NAT** con adaptador **Intel PRO/1000**: así ARGOS
+   ve al PC como `10.0.2.2` y usa el puerto 8080.
+
+**Opción B – pasarela en la nube (Fly.io):** `fly deploy` desde `nube/` y luego,
+dentro de ARGOS, `scholar gw mi-app.fly.dev` o Internet → 5 → tecla C.
+
+Internet → *5. Verificar conexión* revisa paso a paso tarjeta, IP (DHCP), DNS y
+pasarela, y dice qué hacer. La pasarela elegida se guarda en `pasarela.cfg`
+(escribe `auto` para volver a la del PC).
+
 ## Mejoras basadas en las clases (diciembre 2026)
 
 Cada mejora está en su propio commit (`git log`) y el código lleva

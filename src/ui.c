@@ -780,7 +780,7 @@ static void ui_ajustes(void) {
                     if (scholar_probar_salud() == 0)
                         u_scpy(aviso, "¡Conectado! Internet y Google Académico en línea.", sizeof(aviso));
                     else
-                        u_scpy(aviso, "IP obtenida, pero el servidor académico no responde.", sizeof(aviso));
+                        u_scpy(aviso, "IP obtenida, pero la pasarela no responde. Usa Internet -> 5.", sizeof(aviso));
                 } else {
                     u_scpy(aviso, "No se pudo obtener IP. Revisa VirtualBox -> Red -> NAT.", sizeof(aviso));
                 }
@@ -1183,6 +1183,111 @@ static void ui_traductor_escolar(void) {
     }
 }
 
+/* ---------- Diagnóstico de red paso a paso ----------
+ * Revisa la conexión por capas, de abajo hacia arriba, y dice en palabras
+ * simples cuál paso falla:
+ *   1) Tarjeta de red (Intel e1000 encontrada por PCI)
+ *   2) Dirección IP (DHCP)
+ *   3) DNS (traducir google.com a una IP)
+ *   4) Pasarela de ARGOS (/health), que es la que entra a Google Académico y YouTube
+ * Con la tecla C se puede cambiar la pasarela (queda guardada en pasarela.cfg).
+ */
+static void diag_linea(int y, const char *paso, int estado, const char *detalle) {
+    /* estado: 1 = bien, 0 = falla, -1 = no se pudo probar */
+    kvga_texto_en(9, y, kcol_caja(), paso);
+    if (estado == 1)       kvga_texto_en(36, y, kcol_ok(),    "[ OK ]   ");
+    else if (estado == 0)  kvga_texto_en(36, y, kcol_aviso(), "[FALLA]  ");
+    else                   kvga_texto_en(36, y, kcol_caja_ten(), "[ -- ]   ");
+    kvga_texto_en(45, y, kcol_caja_ten(), detalle);
+}
+
+static void ui_diagnostico_red(void) {
+    char aviso[76] = "";
+    while (1) {
+        kvga_barra_titulo("ARGOS - VERIFICAR CONEXIÓN A INTERNET");
+        kvga_limpiar_area(1, 23, kcol_fondo());
+        kvga_dibujar_caja(6, 2, 68, 20, kcol_caja(), kcol_borde());
+        kvga_texto_en(20, 3, kcol_caja_tit(), "DIAGNÓSTICO DE RED PASO A PASO");
+        barra_inferior("Probando la conexión, espera unos segundos...", 1);
+
+        /* Paso 1: tarjeta de red */
+        int ok_nic = net_listo();
+        diag_linea(5, "1. Tarjeta de red", ok_nic, ok_nic ? "Intel PRO/1000" : "no encontrada");
+
+        /* Paso 2: IP por DHCP (si no hay, se intenta de nuevo) */
+        int ok_ip = -1;
+        char ip_txt[20] = "";
+        if (ok_nic) {
+            if (!net_tiene_ip()) { net_dhcp(1); scholar_init(); }
+            ok_ip = net_tiene_ip();
+            if (ok_ip) u_ip_str(net_mi_ip(), ip_txt);
+            else u_scpy(ip_txt, "el DHCP no respondió", sizeof(ip_txt));
+        }
+        diag_linea(7, "2. Dirección IP (DHCP)", ok_ip, ok_ip == -1 ? "" : ip_txt);
+
+        /* Paso 3: DNS */
+        int ok_dns = -1;
+        if (ok_ip == 1) {
+            uint32_t ip_g = 0;
+            ok_dns = (net_resolver_dns("google.com", &ip_g) == 0) ? 1 : 0;
+        }
+        diag_linea(9, "3. DNS (nombres web)", ok_dns, ok_dns == 1 ? "google.com encontrado" : (ok_dns == 0 ? "no responde" : ""));
+
+        /* Paso 4: pasarela de ARGOS */
+        int ok_gw = -1;
+        if (ok_ip == 1) ok_gw = (scholar_probar_salud() == 0) ? 1 : 0;
+        diag_linea(11, "4. Pasarela de ARGOS", ok_gw, scholar_gateway_str());
+
+        /* Consejo según el primer paso que falló */
+        const char *c1 = "", *c2 = "", *c3 = "";
+        if (!ok_nic) {
+            c1 = "La máquina virtual no tiene tarjeta de red compatible.";
+            c2 = "Apágala y en Configuración -> Red elige: Conectado a NAT,";
+            c3 = "tipo de adaptador Intel PRO/1000 MT Desktop.";
+        } else if (ok_ip != 1) {
+            c1 = "La red de la máquina virtual no entrega dirección IP.";
+            c2 = "Revisa que el adaptador esté en NAT y el cable conectado,";
+            c3 = "y luego vuelve a probar con la tecla R.";
+        } else if (ok_gw != 1 && !scholar_gateway_en_nube()) {
+            c1 = "Falta encender la pasarela en tu PC (Windows):";
+            c2 = "abre C:\\Users\\Public\\argos_nube\\iniciar_pasarela.bat";
+            c3 = "y déjala abierta. Luego pulsa R para probar de nuevo.";
+        } else if (ok_gw != 1) {
+            c1 = "La pasarela en la nube no responde.";
+            c2 = ok_dns == 1 ? "Revisa en tu PC con: fly status  (o fly deploy)."
+                             : "El DNS falla: revisa el Internet de tu PC.";
+            c3 = "Con la tecla C puedes volver a la pasarela local (auto).";
+        } else {
+            c1 = "¡Todo funciona! Ya puedes usar Google Académico y YouTube.";
+        }
+        kvga_texto_en(9, 14, kcol_acento(), "Qué hacer:");
+        kvga_texto_en(9, 16, ok_gw == 1 ? kcol_ok() : kcol_caja(), c1);
+        kvga_texto_en(9, 17, kcol_caja(), c2);
+        kvga_texto_en(9, 18, kcol_caja(), c3);
+
+        if (aviso[0]) { barra_inferior(aviso, 1); aviso[0] = '\0'; }
+        else barra_inferior("R: Probar de nuevo | C: Cambiar pasarela | ESC: Volver", 0);
+        kset_cursor(9, 19);   /* cursor fuera de la tabla de resultados */
+
+        int k = teclado_getkey();
+        if (k == KEY_ESC || k == KEY_ENTER) break;
+        if (k == 'c' || k == 'C') {
+            char nueva[64];
+            u_scpy(nueva, scholar_gateway_en_nube() ? scholar_gateway_str() : "auto", sizeof(nueva));
+            if (popup_entrada("Pasarela (auto = la de tu PC)", "Dirección: ", nueva, sizeof(nueva)) && nueva[0]) {
+                const char *err = 0;
+                if (scholar_configurar_pasarela(nueva, &err) != 0)
+                    u_scpy(aviso, err ? err : "Dirección inválida.", sizeof(aviso));
+                else if (err)
+                    u_scpy(aviso, "Pasarela cambiada, pero no se guardó (inicia como admin).", sizeof(aviso));
+                else
+                    u_scpy(aviso, "Pasarela cambiada y guardada en pasarela.cfg.", sizeof(aviso));
+            }
+        }
+        /* Cualquier otra tecla (incluida R) repite la prueba */
+    }
+}
+
 /* ---------- Submenu de Internet (Servicios Educativos) ---------- */
 static void ui_menu_internet(void) {
     int sel = 0;
@@ -1249,12 +1354,7 @@ static void ui_menu_internet(void) {
             else if (sel == 2) ui_diccionario_escolar();
             else if (sel == 3) ui_traductor_escolar();
             else if (sel == 4) {
-                barra_inferior("Probando conexión a Internet...", 1);
-                if (!net_tiene_ip()) net_dhcp(1);
-                if (scholar_probar_salud() == 0)
-                    u_scpy(aviso, "¡Conexión lista! Todos los servicios de Internet funcionan.", sizeof(aviso));
-                else
-                    u_scpy(aviso, "Sin respuesta del servidor. Verifica tu conexión a Internet.", sizeof(aviso));
+                ui_diagnostico_red();   /* diagnóstico paso a paso */
             } else {
                 break;
             }

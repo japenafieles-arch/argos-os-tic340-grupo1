@@ -118,18 +118,111 @@ static void ip_a_str(uint32_t ip, char *out) {
     out[p] = '\0';
 }
 
+/* ---------- Configuración de la pasarela ----------
+ * ARGOS no tiene HTTPS (cifrado TLS), así que no puede hablar directo con
+ * Google Académico ni con YouTube. Por eso usa una "pasarela": un programa
+ * en Python que recibe pedidos HTTP simples de ARGOS y los reenvía por HTTPS.
+ *
+ * Orden para elegir la pasarela al arrancar:
+ *   1) El archivo pasarela.cfg de la raíz (lo escribe "scholar gw" o el menú).
+ *   2) El host fijado al compilar (make SCHOLAR_HOST=...).
+ *   3) Modo "auto": la puerta de enlace que dio el DHCP (en VirtualBox NAT y
+ *      QEMU es 10.0.2.2, que es tu propio PC) en el puerto 8080.
+ */
+#define PASARELA_CFG "pasarela.cfg"
+
+/* 1 si el texto tiene alguna letra: entonces es un dominio (ej. x.fly.dev) y no una IP */
+static int s_tiene_letra(const char *s) {
+    for (; *s; s++) if ((*s >= 'a' && *s <= 'z') || (*s >= 'A' && *s <= 'Z')) return 1;
+    return 0;
+}
+
+/* Separa "host[:puerto]" en sus partes. Devuelve 0 si es válido.
+ * Sin puerto: 80 para dominios (nube) y 8080 para IPs (pasarela local). */
+static int parsear_host_puerto(const char *txt, char *host, int max_host, uint16_t *port) {
+    while (*txt == ' ') txt++;
+    int hi = 0;
+    while (*txt && *txt != ':' && *txt != ' ' && *txt != '\n' && *txt != '\r' && hi < max_host - 1)
+        host[hi++] = *txt++;
+    host[hi] = '\0';
+    if (!host[0]) return -1;
+    *port = s_tiene_letra(host) ? 80 : 8080;
+    if (*txt == ':') {
+        txt++;
+        uint32_t v = 0;
+        int dig = 0;
+        while (*txt >= '0' && *txt <= '9') { v = v * 10u + (uint32_t)(*txt - '0'); txt++; dig++; }
+        if (!dig || v < 1 || v > 65535) return -2;
+        *port = (uint16_t)v;
+    }
+    return 0;
+}
+
+/* Modo automático: usar la puerta de enlace del DHCP (el PC anfitrión) */
+static void usar_modo_auto(void) {
+    uint32_t gw = net_mi_gw();
+    if (gw != 0) ip_a_str(gw, gw_host);
+    else s_scpy(gw_host, "10.0.2.2", sizeof(gw_host));
+    gw_port = 8080;
+    gw_en_nube = 0;
+}
+
 void scholar_init(void) {
-    if (!s_igual(SCHOLAR_DEFAULT_HOST, "auto") && SCHOLAR_DEFAULT_HOST[0] != '\0') {
+    /* 1) ¿Hay una pasarela guardada por el usuario? */
+    char cfg[96];
+    int n = fs_leer_raiz_archivo(PASARELA_CFG, cfg, sizeof(cfg));
+    if (n > 0 && !s_empieza(cfg, "auto")) {
+        char h[64]; uint16_t pt = 0;
+        if (parsear_host_puerto(cfg, h, sizeof(h), &pt) == 0) {
+            s_scpy(gw_host, h, sizeof(gw_host));
+            gw_port = pt;
+            gw_en_nube = s_tiene_letra(h);
+            actualizar_gw_label();
+            return;
+        }
+    }
+    /* 2) Host fijado al compilar, o 3) modo automático */
+    if (n <= 0 && !s_igual(SCHOLAR_DEFAULT_HOST, "auto") && SCHOLAR_DEFAULT_HOST[0] != '\0') {
         s_scpy(gw_host, SCHOLAR_DEFAULT_HOST, sizeof(gw_host));
         gw_port = (uint16_t)SCHOLAR_DEFAULT_PORT;
         gw_en_nube = 1;
     } else {
-        uint32_t gw = net_mi_gw();
-        if (gw != 0) ip_a_str(gw, gw_host);
-        gw_port = 8080;
-        gw_en_nube = 0;
+        usar_modo_auto();
     }
     actualizar_gw_label();
+}
+
+/* Cambia la pasarela desde el menú o la consola y la guarda en pasarela.cfg.
+ * texto: "auto", "10.0.2.2:8080", "mi-app.fly.dev", etc.
+ * Devuelve 0 si se aplicó (aunque no se pudiera guardar: ver *err_out). */
+int scholar_configurar_pasarela(const char *texto, const char **err_out) {
+    if (err_out) *err_out = 0;
+    while (*texto == ' ') texto++;
+    if (s_empieza(texto, "auto")) {
+        usar_modo_auto();
+    } else {
+        char h[64]; uint16_t pt = 0;
+        int r = parsear_host_puerto(texto, h, sizeof(h), &pt);
+        if (r == -1) { if (err_out) *err_out = "Dirección vacía o inválida."; return -1; }
+        if (r == -2) { if (err_out) *err_out = "Puerto inválido (debe ser 1..65535)."; return -1; }
+        s_scpy(gw_host, h, sizeof(gw_host));
+        gw_port = pt;
+        gw_en_nube = s_tiene_letra(h);
+    }
+    actualizar_gw_label();
+
+    /* Guardar para el próximo arranque ("auto" también se guarda) */
+    char linea[90];
+    s_scpy(linea, s_empieza(texto, "auto") ? "auto" : gw_label, sizeof(linea) - 1);
+    int l = s_slen(linea);
+    linea[l] = '\n'; linea[l + 1] = '\0';
+    const char *e = 0;
+    if (fs_guardar_raiz_archivo(PASARELA_CFG, linea, &e) != 0) {
+        if (err_out) *err_out = e ? e : "No se pudo guardar pasarela.cfg";
+    } else {
+        fs_save_silencioso(&e);
+    }
+    return 0;
 }
 
 const char *scholar_gateway_str(void) {
@@ -419,7 +512,7 @@ static int ejecutar_busqueda(const char *query, int page, const char **err_out) 
         return -5;
     }
     if (n < 0) {
-        if (err_out) *err_out = gw_en_nube ? "No se pudo conectar al servidor académico. Revisa tu Internet." : "No responde la pasarela local (10.0.2.2:8080).";
+        if (err_out) *err_out = gw_en_nube ? "No se pudo conectar al servidor académico. Revisa tu Internet." : "La pasarela no está encendida en tu PC. Abre iniciar_pasarela.bat en Windows.";
         return -2;
     }
     if (code != 200) {
@@ -792,8 +885,13 @@ static void cmd_scholar_status(void) {
     } else {
         kset_color(0x0C); kprint("  Estado   : SIN RESPUESTA\n");
         kset_color(0x07);
-        kprint("  Ejecuta en Windows/WSL: python argos_scholar_gateway.py\n");
-        kprint("  Si cambiaste la IP del host usa: scholar gw <ip:puerto>\n");
+        if (gw_en_nube) {
+            kprint("  La pasarela en la nube no responde. Revisa con: fly status\n");
+        } else {
+            kprint("  La pasarela no está encendida en tu PC. En Windows abre:\n");
+            kprint("    C:\\Users\\Public\\argos_nube\\iniciar_pasarela.bat\n");
+        }
+        kprint("  Para usar otra pasarela: scholar gw <ip:puerto | dominio | auto>\n");
     }
     kset_color(0x07);
 }
@@ -801,29 +899,24 @@ static void cmd_scholar_status(void) {
 static void cmd_scholar_gw(const char *arg) {
     while (*arg == ' ') arg++;
     if (!*arg) {
-        kprint("Pasarela actual: "); kprint(gw_label); kprint("\n");
-        kprint("Uso: scholar gw <ip[:puerto]>   (ej: scholar gw 10.0.2.2:8080)\n");
+        kprint("Pasarela actual: "); kprint(gw_label);
+        kprint(gw_en_nube ? "  (en la nube)\n" : "  (local, en tu PC)\n");
+        kprint("Uso: scholar gw <ip[:puerto]> | <dominio[:puerto]> | auto\n");
+        kprint("  ej: scholar gw 10.0.2.2:8080     scholar gw mi-app.fly.dev\n");
         return;
     }
-    char nh[64];
-    int hi = 0;
-    const char *p = arg;
-    while (*p && *p != ':' && *p != ' ' && hi < 63) nh[hi++] = *p++;
-    nh[hi] = '\0';
-    if (!nh[0]) { kprint("Error: dirección inválida.\n"); return; }
-
-    uint16_t np = 8080;
-    if (*p == ':') {
-        p++;
-        uint32_t v = 0;
-        while (*p >= '0' && *p <= '9') { v = v * 10 + (uint32_t)(*p - '0'); p++; }
-        if (v < 1 || v > 65535) { kprint("Error: puerto inválido (1..65535).\n"); return; }
-        np = (uint16_t)v;
+    const char *err = 0;
+    if (scholar_configurar_pasarela(arg, &err) != 0) {
+        kset_color(0x0C); kprint("Error: "); kprint(err); kprint("\n"); kset_color(0x07);
+        return;
     }
-    s_scpy(gw_host, nh, sizeof(gw_host));
-    gw_port = np;
-    actualizar_gw_label();
     kprint("Pasarela actualizada a: "); kprint(gw_label); kprint("\n");
+    if (err) {
+        kset_color(0x0E); kprint("Aviso: no se guardó para el próximo arranque ("); kprint(err); kprint(")\n");
+        kset_color(0x07);
+    } else {
+        kprint("Guardada en pasarela.cfg (se usará al volver a arrancar).\n");
+    }
 }
 
 void scholar_cmd(const char *args) {
@@ -833,7 +926,7 @@ void scholar_cmd(const char *args) {
         kset_color(0x07);
         kprint("  scholar <tema>          : Busca artículos en Google Académico\n");
         kprint("  scholar status          : Verifica la conexión con la pasarela\n");
-        kprint("  scholar gw <ip[:port]>  : Configura la pasarela (actual: ");
+        kprint("  scholar gw <host|auto>   : Configura y guarda la pasarela (actual: ");
         kprint(gw_label); kprint(")\n");
         kset_color(0x08);
         kprint("  Ejemplo: scholar sistemas operativos paginación\n");

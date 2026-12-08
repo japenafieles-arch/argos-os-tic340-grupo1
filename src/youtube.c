@@ -557,7 +557,7 @@ static int yt_ejecutar_busqueda(const char *query, int page, const char **err_ou
     if (n < 0) {
         if (err_out) *err_out = scholar_gateway_en_nube()
             ? "No responde la pasarela en la nube (verifica Internet o actualiza Fly.io)."
-            : "No responde la pasarela local (inicia argos_scholar_gateway.py v4.2).";
+            : "La pasarela no está encendida en tu PC. Abre iniciar_pasarela.bat.";
         return -2;
     }
     if (code == 404) {
