@@ -38,8 +38,91 @@ try:
 except Exception:
     HAS_PIL = False
 
-HAS_FFMPEG = shutil.which("ffmpeg") is not None
-HAS_YTDLP = shutil.which("yt-dlp") is not None
+# ---------------------------------------------------------------------------
+# Herramientas para el video fluido de YouTube (Nivel 1: stream real a 12 FPS)
+#   - yt-dlp : obtiene el enlace del video. Desde 2025 YouTube exige además un
+#              motor de JavaScript (deno) para descifrar los enlaces.
+#   - ffmpeg : decodifica el video a 64x36 píxeles.
+# Si falta cualquiera de las tres, la pasarela cae al "storyboard" de YouTube
+# (miniaturas sueltas a 3 FPS), que se ve como un GIF.
+# Se buscan primero en el PATH y si no, en los paquetes de pip, así funciona
+# en Windows sin tocar variables de entorno.
+# ---------------------------------------------------------------------------
+import importlib.util
+import sysconfig
+
+
+def _carpetas_scripts():
+    """Carpetas donde pip deja los programas (yt-dlp.exe, deno.exe, ...)."""
+    out = []
+    for esquema in (None, "nt_user", "posix_user"):
+        try:
+            d = sysconfig.get_path("scripts", esquema) if esquema else sysconfig.get_path("scripts")
+            if d and os.path.isdir(d) and d not in out:
+                out.append(d)
+        except Exception:
+            pass
+    return out
+
+
+def _buscar_programa(nombre):
+    ruta = shutil.which(nombre)
+    if ruta:
+        return ruta
+    for d in _carpetas_scripts():
+        ruta = shutil.which(nombre, path=d)
+        if ruta:
+            return ruta
+    return None
+
+
+def _buscar_ytdlp():
+    ruta = _buscar_programa("yt-dlp")
+    if ruta:
+        return [ruta]
+    if importlib.util.find_spec("yt_dlp") is not None:     # instalado con pip
+        return [sys.executable, "-m", "yt_dlp"]
+    return None
+
+
+def _buscar_ffmpeg():
+    ruta = _buscar_programa("ffmpeg")
+    if ruta:
+        return ruta
+    try:                                                   # pip install imageio-ffmpeg
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return None
+
+
+def _buscar_js():
+    """Motor de JavaScript para yt-dlp. Si viene de pip (paquete "deno"), se
+    añade su carpeta al PATH para que yt-dlp lo encuentre solo."""
+    for nombre in ("deno", "node"):
+        ruta = _buscar_programa(nombre)
+        if ruta:
+            break
+    else:
+        ruta = None
+        try:
+            import deno                                    # pip install deno
+            ruta = deno.find_deno_bin()
+        except Exception:
+            pass
+    if ruta:
+        carpeta = os.path.dirname(ruta)
+        if carpeta not in os.environ.get("PATH", "").split(os.pathsep):
+            os.environ["PATH"] = carpeta + os.pathsep + os.environ.get("PATH", "")
+    return ruta
+
+
+YTDLP_CMD = _buscar_ytdlp()
+FFMPEG_EXE = _buscar_ffmpeg()
+JS_RUNTIME = _buscar_js()
+HAS_FFMPEG = FFMPEG_EXE is not None
+HAS_YTDLP = YTDLP_CMD is not None
+HAS_JS = JS_RUNTIME is not None
 
 # Dirección donde escucha. En Windows el instalador usa 127.0.0.1 (solo este PC):
 # VirtualBox en NAT llega igual por 10.0.2.2 y Windows no muestra aviso del firewall.
@@ -59,7 +142,7 @@ YT_W = 64
 YT_H = 18
 YT_PH = YT_H * 2  # 36 pixeles verticales
 WIN_SEC = 6
-WIN_FPS = 10
+WIN_FPS = 12                    # 12 cuadros por segundo: se ve fluido en ARGOS
 WIN_FRAMES = WIN_SEC * WIN_FPS  # 30 frames por ventana
 MAX_VIDEO_SEC = 600             # Hasta 10 minutos por video (3000 frames)
 
@@ -994,12 +1077,17 @@ def _resolver_meta_video(video_id):
     if HAS_YTDLP and HAS_FFMPEG:
         try:
             yt_url = f"https://www.youtube.com/watch?v={video_id}"
-            cmd = [
-                "yt-dlp", "--no-playlist", "--no-warnings",
+            cmd = YTDLP_CMD + [
+                "--no-playlist", "--no-warnings",
+            ]
+            if JS_RUNTIME and os.path.basename(JS_RUNTIME).lower().startswith("node"):
+                cmd += ["--js-runtimes", "node"]      # yt-dlp solo activa deno por defecto
+            cmd += [
                 "-f", "worst[ext=mp4]/18/worstvideo[height<=360]/worst",
                 "--get-duration", "-g", yt_url,
             ]
-            p = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+            # 25 s: la primera vez yt-dlp y deno tardan más en descifrar el enlace
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
             if p.returncode == 0:
                 lines = [ln.strip() for ln in p.stdout.splitlines() if ln.strip()]
                 stream_url = next((ln for ln in lines if ln.startswith("http")), "")
@@ -1012,7 +1100,7 @@ def _resolver_meta_video(video_id):
                     meta = {
                         "kind": "stream",
                         "stream_url": stream_url,
-                        "mode": "VIDEO COMPLETO 16:9 (10 FPS)",
+                        "mode": f"VIDEO COMPLETO 16:9 ({WIN_FPS} FPS)",
                         "fps": WIN_FPS,
                         "dur": dur_s,
                         "total": max(WIN_FRAMES, dur_s * WIN_FPS),
@@ -1192,7 +1280,7 @@ class StreamSession:
     def _start_ffmpeg(self):
         start_sec = self.base_frame / float(self.fps)
         cmd = [
-            "ffmpeg", "-hide_banner", "-loglevel", "error",
+            FFMPEG_EXE, "-hide_banner", "-loglevel", "error",
             "-user_agent", BROWSER_HEADERS["User-Agent"],
             "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "2",
             "-rw_timeout", "10000000",
@@ -1433,7 +1521,7 @@ def _fallback_storyboard_o_capturas(video_id):
 
 
 def formatear_yt_batch(video_id, start, count):
-    count = max(1, min(count, 20))
+    count = max(1, min(count, 40))   # ARGOS pide lotes de hasta 30 cuadros
 
     # 1) Videos Demo integrados (64x36 HD + Paletas DAC propias)
     if video_id.startswith("DEMO_"):
@@ -1733,7 +1821,7 @@ class ArgosGatewayHandler(BaseHTTPRequestHandler):
             self.enviar_texto(200, _argos_diccionario(_w, _lg))
             return
         if parsed.path in ("/", "/health"):
-            caps = f"PIL={'SI' if HAS_PIL else 'NO'} FFMPEG={'SI' if HAS_FFMPEG else 'NO'} YTDLP={'SI' if HAS_YTDLP else 'NO'}"
+            caps = f"PIL={'SI' if HAS_PIL else 'NO'} FFMPEG={'SI' if HAS_FFMPEG else 'NO'} YTDLP={'SI' if HAS_YTDLP else 'NO'} JS={'SI' if HAS_JS else 'NO'}"
             self.enviar_texto(200, f"OK ARGOS-GATEWAY v4.3 (Scholar + YouTube HD 16:9 + Paginacion | {caps})\n")
             return
 
@@ -1779,7 +1867,7 @@ class ArgosGatewayHandler(BaseHTTPRequestHandler):
             except ValueError:
                 start = 0
             try:
-                count = max(1, min(int((qs.get("count") or ["6"])[0]), 20))
+                count = max(1, min(int((qs.get("count") or ["6"])[0]), 40))
             except ValueError:
                 count = 6
             print(f"[ARGOS-YT] Batch HD v={vid} start={start} count={count}", flush=True)
@@ -1851,7 +1939,13 @@ def main():
     print("===================================================================", flush=True)
     print("  ARGOS OS - Pasarela Internet v4.3 (Paginación + YouTube HD 16:9 DAC)", flush=True)
     print(f"  Escuchando en http://{HOST}:{puerto}", flush=True)
-    print(f"  Motores: Pillow={HAS_PIL} | ffmpeg={HAS_FFMPEG} | yt-dlp={HAS_YTDLP}", flush=True)
+    print(f"  Motores: Pillow={HAS_PIL} | ffmpeg={HAS_FFMPEG} | yt-dlp={HAS_YTDLP} | JavaScript={HAS_JS}", flush=True)
+    if HAS_FFMPEG and HAS_YTDLP and HAS_JS:
+        print(f"  YouTube: video fluido a {WIN_FPS} FPS listo", flush=True)
+    else:
+        faltan = [n for n, ok in (("ffmpeg", HAS_FFMPEG), ("yt-dlp", HAS_YTDLP), ("deno", HAS_JS)) if not ok]
+        print(f"  YouTube: falta {', '.join(faltan)} -> se verá como GIF (storyboard).", flush=True)
+        print('  Arreglo: py -m pip install --user -U "yt-dlp[default]" imageio-ffmpeg deno', flush=True)
     print("===================================================================", flush=True)
     try:
         srv.serve_forever()

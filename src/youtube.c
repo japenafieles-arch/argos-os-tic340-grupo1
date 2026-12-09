@@ -22,8 +22,8 @@
 #define YT_X0      7     /* Marco 66x20 centrado: cols 7..72, video interno cols 8..71 */
 #define YT_Y0      2     /* Filas 2..21, video interno filas 3..20 */
 #define YT_MAX_RES 6
-#define YT_BATCH   16
-#define YT_RX_SZ   57344
+#define YT_BATCH   30    /* cuadros por pedido: menos pausas entre tramos (2,5 s a 12 FPS) */
+#define YT_RX_SZ   102400 /* ~2,4 KB por cuadro x 30 + cabecera */
 
 typedef struct {
     char id[20];
@@ -883,7 +883,7 @@ static void youtube_reproducir(const char *vid, const char *titulo, const char *
                     yt_pintar_frame(fi, estilo_ascii, color_mode);
                     yt_dibujar_hud(titulo, frame_abs, tot, fps_cur, pausado, estilo_ascii, color_mode);
                 } else if (k == '+' || k == '=') {
-                    if (fps_cur < 10) fps_cur++;
+                    if (fps_cur < 12) fps_cur++;
                     yt_dibujar_hud(titulo, frame_abs, tot, fps_cur, pausado, estilo_ascii, color_mode);
                 } else if (k == '-' || k == '_') {
                     if (fps_cur > 1) fps_cur--;

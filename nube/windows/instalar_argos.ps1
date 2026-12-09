@@ -67,21 +67,15 @@ if (-not $Python) {
 Bien "Python: $Python"
 
 # --------------------------------------------------------------------------
-# 2) Librerías: Pillow (imágenes) y yt-dlp (YouTube). ffmpeg es opcional.
+# 2) Librerías para YouTube fluido (todas por pip, sin tocar el PATH):
+#    Pillow (imágenes), yt-dlp[default] (enlaces de YouTube), deno (motor de
+#    JavaScript que YouTube exige a yt-dlp) e imageio-ffmpeg (trae ffmpeg).
 # --------------------------------------------------------------------------
 Paso "2/5 Instalando librerías de la pasarela..."
-& $Python -m pip install --user --quiet --disable-pip-version-check --upgrade pillow yt-dlp
-if ($LASTEXITCODE -ne 0) { Aviso "pip tuvo un problema; YouTube podría funcionar con menos calidad." }
-else { Bien "Pillow y yt-dlp listos" }
-
-if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
-    if (Get-Command winget -ErrorAction SilentlyContinue) {
-        Aviso "Instalando ffmpeg (video fluido en YouTube)..."
-        winget install -e --id Gyan.FFmpeg --silent --accept-package-agreements --accept-source-agreements | Out-Null
-    } else {
-        Aviso "Sin ffmpeg: YouTube mostrará capturas en lugar de video fluido."
-    }
-}
+Aviso "Descargando librerías (la primera vez son unos 100 MB, ten paciencia)..."
+& $Python -m pip install --user --quiet --disable-pip-version-check --upgrade pillow "yt-dlp[default]" deno imageio-ffmpeg
+if ($LASTEXITCODE -ne 0) { Aviso "pip tuvo un problema; YouTube podría verse como GIF. Vuelve a ejecutar el instalador." }
+else { Bien "Pillow, yt-dlp, deno y ffmpeg listos (YouTube fluido)" }
 
 # --------------------------------------------------------------------------
 # 3) Pasarela: copiarla y hacer que arranque sola y oculta con Windows

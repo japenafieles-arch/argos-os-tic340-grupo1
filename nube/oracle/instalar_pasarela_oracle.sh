@@ -9,7 +9,7 @@
 #
 #    1. Crea 1 GB de memoria de intercambio (swap), porque el servidor
 #       gratis solo tiene 1 GB de RAM y ffmpeg necesita un poco más a veces.
-#    2. Instala Python, Pillow (imágenes), ffmpeg (video) y yt-dlp (YouTube).
+#    2. Instala Python, Pillow (imágenes), ffmpeg (video), yt-dlp y deno (YouTube).
 #    3. Abre el puerto 80 en el firewall interno de Ubuntu.
 #    4. Crea el servicio "argos-pasarela" que arranca solo al encender el
 #       servidor y se reinicia si se cae.
@@ -33,11 +33,12 @@ fi
 # --- 2) Programas que usa la pasarela ------------------------------------
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
-apt-get install -y python3 python3-pil ffmpeg curl iptables-persistent
-# yt-dlp como programa único (versión más reciente, se actualiza cada día)
-curl -L https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o /usr/local/bin/yt-dlp
-chmod a+rx /usr/local/bin/yt-dlp
-echo '0 4 * * * root /usr/local/bin/yt-dlp -U >/dev/null 2>&1' > /etc/cron.d/argos-ytdlp
+apt-get install -y python3 python3-venv ffmpeg curl iptables-persistent
+# Entorno de Python propio con Pillow, yt-dlp (+ su parte de JavaScript) y deno,
+# el motor de JavaScript que YouTube exige a yt-dlp. Se actualiza cada día.
+python3 -m venv /opt/argos
+/opt/argos/bin/pip install --upgrade pip pillow "yt-dlp[default]" deno
+echo '0 4 * * * root /opt/argos/bin/pip install -q --upgrade "yt-dlp[default]" deno' > /etc/cron.d/argos-ytdlp
 
 # --- 3) Abrir el puerto 80 en el firewall de Ubuntu ----------------------
 # Las imágenes de Oracle traen reglas que rechazan todo salvo SSH (22).
@@ -61,7 +62,7 @@ Environment=PORT=80
 Environment=PYTHONUNBUFFERED=1
 # Permite usar el puerto 80 sin ser administrador
 AmbientCapabilities=CAP_NET_BIND_SERVICE
-ExecStart=/usr/bin/python3 -u /home/ubuntu/argos_scholar_gateway.py
+ExecStart=/opt/argos/bin/python -u /home/ubuntu/argos_scholar_gateway.py
 Restart=always
 RestartSec=10
 
