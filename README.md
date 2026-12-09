@@ -69,7 +69,15 @@ ARGOS no tiene HTTPS, así que entra a Google Académico y YouTube a través de
 una **pasarela** (`nube/argos_scholar_gateway.py`) que traduce HTTP a HTTPS.
 Sin la pasarela encendida, *Verificar conexión* muestra "Sin respuesta".
 
-**Opción A – pasarela en tu PC (modo `auto`, por defecto):**
+**Opción recomendada – instalador de un clic (`make paquete`):** genera
+`build/ArgosOS_Windows.zip`. En cualquier PC con Windows se descomprime y se da
+doble clic a `Instalar_ArgosOS.bat`: instala Python si falta, deja la pasarela
+encendiéndose sola y oculta al iniciar Windows, crea la máquina virtual
+"ArgosOS" (NAT + Intel PRO/1000 + disco de 64 MB) y la abre. Una máquina virtual
+no puede instalar programas en el PC (está aislada por seguridad), por eso
+hace falta este paso una vez por computadora.
+
+**Opción A – pasarela en tu PC a mano (modo `auto`, por defecto):**
 
 1. `make windows` (copia la ISO y la carpeta `argos_nube` a `C:\Users\Public`).
 2. En Windows, doble clic en `C:\Users\Public\argos_nube\iniciar_pasarela.bat`

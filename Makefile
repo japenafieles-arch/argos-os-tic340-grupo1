@@ -54,7 +54,7 @@ KERNEL := $(BUILD_DIR)/kernel.elf
 ISO    := $(BUILD_DIR)/argos_os.iso
 
 # --- Reglas -----------------------------------------------------------------
-.PHONY: all kernel iso run windows clean
+.PHONY: all kernel iso run windows paquete clean
 
 all: iso
 
@@ -101,8 +101,23 @@ windows: $(ISO)
 	mkdir -p /mnt/c/Users/Public/argos_nube
 	cp nube/argos_scholar_gateway.py nube/iniciar_pasarela.bat nube/Dockerfile nube/fly.toml /mnt/c/Users/Public/argos_nube/
 	cp nube/oracle/instalar_pasarela_oracle.sh nube/oracle/GUIA_ORACLE.md /mnt/c/Users/Public/argos_nube/
+	$(MAKE) paquete
+	rm -rf /mnt/c/Users/Public/ArgosOS_Windows
+	cp -r $(BUILD_DIR)/ArgosOS_Windows /mnt/c/Users/Public/
+	@echo "Instalador: C:\\Users\\Public\\ArgosOS_Windows\\Instalar_ArgosOS.bat"
 	@echo "Copiado a Windows: C:\\Users\\Public\\argos_os.iso"
 	@echo "Pasarela: abre C:\\Users\\Public\\argos_nube\\iniciar_pasarela.bat"
+
+# Carpeta lista para llevar a cualquier PC con Windows (instalador de un clic):
+# build/ArgosOS_Windows/ y build/ArgosOS_Windows.zip
+PAQUETE := $(BUILD_DIR)/ArgosOS_Windows
+paquete: $(ISO)
+	rm -rf $(PAQUETE) $(PAQUETE).zip
+	mkdir -p $(PAQUETE)
+	cp $(ISO) nube/argos_scholar_gateway.py nube/windows/Instalar_ArgosOS.bat \
+	   nube/windows/instalar_argos.ps1 nube/windows/LEEME.txt $(PAQUETE)/
+	cd $(BUILD_DIR) && zip -qr ArgosOS_Windows.zip ArgosOS_Windows
+	@echo "Listo: $(PAQUETE).zip (descomprimir y doble clic en Instalar_ArgosOS.bat)"
 
 clean:
 	rm -rf $(BUILD_DIR)

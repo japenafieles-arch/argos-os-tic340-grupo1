@@ -1,0 +1,19 @@
+ARGOS OS - Cómo usarlo en cualquier computadora con Windows
+============================================================
+
+1. Copia esta carpeta completa a la computadora (USB, Drive, etc.).
+2. Doble clic en  Instalar_ArgosOS.bat
+3. Espera a que termine: instala lo necesario y abre ArgosOS solo.
+
+Desde ese momento:
+- La pasarela de Internet (para Google Académico y YouTube) se enciende sola,
+  sin ventanas, cada vez que inicias Windows.
+- Para volver a usar ArgosOS, abre VirtualBox y arranca la máquina "ArgosOS".
+- Si te pasan una ISO nueva, reemplaza argos_os.iso en esta carpeta y vuelve
+  a dar doble clic en Instalar_ArgosOS.bat (tus archivos se conservan).
+
+Requisitos: Windows 10 u 11 e Internet. Si no tienes VirtualBox, el
+instalador intenta instalarlo (Windows pedirá permiso de administrador).
+
+Para quitar el arranque automático de la pasarela: Win+R, escribe
+shell:startup y borra "ArgosOS Pasarela.vbs".

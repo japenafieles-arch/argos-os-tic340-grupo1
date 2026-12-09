@@ -40,7 +40,9 @@ except Exception:
 HAS_FFMPEG = shutil.which("ffmpeg") is not None
 HAS_YTDLP = shutil.which("yt-dlp") is not None
 
-HOST = "0.0.0.0"
+# Dirección donde escucha. En Windows el instalador usa 127.0.0.1 (solo este PC):
+# VirtualBox en NAT llega igual por 10.0.2.2 y Windows no muestra aviso del firewall.
+HOST = os.environ.get("ARGOS_HOST", "0.0.0.0")
 PORT = int(os.environ.get("PORT", "8080"))
 MAX_RESULTS = 6
 TIMEOUT_SCHOLAR = 5
@@ -1797,7 +1799,7 @@ def main():
     srv = ThreadingHTTPServer((HOST, puerto), ArgosGatewayHandler)
     print("===================================================================", flush=True)
     print("  ARGOS OS - Pasarela Internet v4.3 (Paginación + YouTube HD 16:9 DAC)", flush=True)
-    print(f"  Escuchando en http://0.0.0.0:{puerto}", flush=True)
+    print(f"  Escuchando en http://{HOST}:{puerto}", flush=True)
     print(f"  Motores: Pillow={HAS_PIL} | ffmpeg={HAS_FFMPEG} | yt-dlp={HAS_YTDLP}", flush=True)
     print("===================================================================", flush=True)
     try:

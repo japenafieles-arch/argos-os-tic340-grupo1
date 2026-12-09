@@ -1,0 +1,195 @@
+﻿# ==========================================================================
+#  ARGOS OS - Instalador de un clic para Windows
+#
+#  Lo abre "Instalar_ArgosOS.bat". Deja todo listo en este PC:
+#    1. Python 3 (lo descarga e instala solo para tu usuario si falta)
+#    2. Librerías de la pasarela: Pillow y yt-dlp (y ffmpeg si se puede)
+#    3. La pasarela de Internet, que se enciende sola y oculta al iniciar
+#       Windows (carpeta "Inicio" del usuario)
+#    4. La máquina virtual "ArgosOS" en VirtualBox: red NAT con tarjeta
+#       Intel PRO/1000, disco de 64 MB para tus archivos y la ISO puesta
+#    5. Abre la máquina virtual
+#
+#  Se puede ejecutar las veces que quieras: si algo ya está hecho, lo salta.
+#  Al ejecutarlo de nuevo con una ISO nueva, la máquina usa la ISO nueva.
+#  No necesita permisos de administrador (salvo para instalar VirtualBox).
+# ==========================================================================
+$ErrorActionPreference = 'Stop'
+$ProgressPreference    = 'SilentlyContinue'   # descargas más rápidas
+
+$Origen  = $PSScriptRoot                                  # carpeta del instalador
+$Destino = Join-Path $env:LOCALAPPDATA 'ArgosOS'          # donde queda instalado
+$NombreVM = 'ArgosOS'
+$PythonUrl = 'https://www.python.org/ftp/python/3.12.8/python-3.12.8-amd64.exe'
+
+function Paso($texto) { Write-Host ""; Write-Host "==> $texto" -ForegroundColor Cyan }
+function Bien($texto) { Write-Host "    $texto" -ForegroundColor Green }
+function Aviso($texto) { Write-Host "    $texto" -ForegroundColor Yellow }
+
+New-Item -ItemType Directory -Force -Path $Destino | Out-Null
+
+# --------------------------------------------------------------------------
+# 1) Python
+# --------------------------------------------------------------------------
+# Devuelve la ruta de python.exe si hay un Python 3 que funcione, o $null.
+# (Ojo: "python" puede ser el atajo falso de la Microsoft Store, por eso se
+#  prueba ejecutándolo y no solo buscándolo.)
+function Buscar-Python {
+    $candidatos = @()
+    $candidatos += Get-ChildItem "$env:LOCALAPPDATA\Programs\Python\Python3*\python.exe" -ErrorAction SilentlyContinue |
+                   Sort-Object FullName -Descending | ForEach-Object { $_.FullName }
+    $candidatos += Get-ChildItem "$env:ProgramFiles\Python3*\python.exe" -ErrorAction SilentlyContinue |
+                   ForEach-Object { $_.FullName }
+    foreach ($exe in $candidatos) {
+        try { & $exe -c "import sys" 2>$null; if ($LASTEXITCODE -eq 0) { return $exe } } catch {}
+    }
+    foreach ($cmd in @('py', 'python')) {
+        try {
+            if ($cmd -eq 'py') { $r = & py -3 -c "import sys;print(sys.executable)" 2>$null }
+            else               { $r = & python -c "import sys;print(sys.executable)" 2>$null }
+            if ($LASTEXITCODE -eq 0 -and $r) { return ($r | Select-Object -First 1).Trim() }
+        } catch {}
+    }
+    return $null
+}
+
+Paso "1/5 Revisando Python..."
+$Python = Buscar-Python
+if (-not $Python) {
+    Aviso "No hay Python. Descargándolo de python.org (unos 25 MB)..."
+    $inst = Join-Path $env:TEMP 'python-instalador.exe'
+    Invoke-WebRequest -Uri $PythonUrl -OutFile $inst -UseBasicParsing
+    Aviso "Instalando Python solo para tu usuario (1-2 minutos)..."
+    Start-Process -FilePath $inst -Wait -ArgumentList '/quiet', 'InstallAllUsers=0', 'PrependPath=1', 'Include_launcher=0', 'Include_test=0'
+    $Python = Buscar-Python
+    if (-not $Python) { throw "No se pudo instalar Python. Instálalo a mano desde https://www.python.org/downloads/" }
+}
+Bien "Python: $Python"
+
+# --------------------------------------------------------------------------
+# 2) Librerías: Pillow (imágenes) y yt-dlp (YouTube). ffmpeg es opcional.
+# --------------------------------------------------------------------------
+Paso "2/5 Instalando librerías de la pasarela..."
+& $Python -m pip install --user --quiet --disable-pip-version-check --upgrade pillow yt-dlp
+if ($LASTEXITCODE -ne 0) { Aviso "pip tuvo un problema; YouTube podría funcionar con menos calidad." }
+else { Bien "Pillow y yt-dlp listos" }
+
+if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+    if (Get-Command winget -ErrorAction SilentlyContinue) {
+        Aviso "Instalando ffmpeg (video fluido en YouTube)..."
+        winget install -e --id Gyan.FFmpeg --silent --accept-package-agreements --accept-source-agreements | Out-Null
+    } else {
+        Aviso "Sin ffmpeg: YouTube mostrará capturas en lugar de video fluido."
+    }
+}
+
+# --------------------------------------------------------------------------
+# 3) Pasarela: copiarla y hacer que arranque sola y oculta con Windows
+# --------------------------------------------------------------------------
+Paso "3/5 Configurando la pasarela de Internet..."
+Copy-Item (Join-Path $Origen 'argos_scholar_gateway.py') $Destino -Force
+$Gateway = Join-Path $Destino 'argos_scholar_gateway.py'
+
+# Script VBS que lanza Python sin ventana (WindowStyle 0 = oculta).
+# ARGOS_HOST=127.0.0.1: solo escucha en este PC, así Windows no pide permiso
+# en el firewall; VirtualBox en NAT llega a ella por 10.0.2.2.
+$vbs = @"
+' ARGOS OS - enciende la pasarela de Internet sin mostrar ventanas
+Set sh = CreateObject("WScript.Shell")
+sh.Environment("Process")("ARGOS_HOST") = "127.0.0.1"
+sh.Environment("Process")("PORT") = "8080"
+sh.CurrentDirectory = "$Destino"
+sh.Run """$Python"" -u ""$Gateway""", 0, False
+"@
+$Lanzador = Join-Path $Destino 'pasarela_oculta.vbs'
+Set-Content -Path $Lanzador -Value $vbs -Encoding Unicode
+
+# Carpeta "Inicio" del usuario: todo lo que esté ahí se abre al iniciar sesión
+$Inicio = [Environment]::GetFolderPath('Startup')
+Copy-Item $Lanzador (Join-Path $Inicio 'ArgosOS Pasarela.vbs') -Force
+Bien "Se encenderá sola cada vez que inicies Windows"
+
+# ¿Ya está encendida? Si no, encenderla ahora
+function Pasarela-Activa {
+    try {
+        $r = Invoke-WebRequest -Uri 'http://127.0.0.1:8080/health' -UseBasicParsing -TimeoutSec 3
+        return ($r.StatusCode -eq 200)
+    } catch { return $false }
+}
+if (-not (Pasarela-Activa)) {
+    Start-Process -FilePath 'wscript.exe' -ArgumentList "`"$Lanzador`""
+    for ($i = 0; $i -lt 15 -and -not (Pasarela-Activa); $i++) { Start-Sleep -Seconds 1 }
+}
+if (Pasarela-Activa) { Bien "Pasarela encendida en http://127.0.0.1:8080" }
+else { Aviso "La pasarela no respondió todavía; ArgosOS lo volverá a intentar." }
+
+# --------------------------------------------------------------------------
+# 4) VirtualBox: crear (o actualizar) la máquina virtual ArgosOS
+# --------------------------------------------------------------------------
+Paso "4/5 Preparando la máquina virtual en VirtualBox..."
+$VBox = $null
+foreach ($d in @($env:VBOX_MSI_INSTALL_PATH, $env:VBOX_INSTALL_PATH, "$env:ProgramFiles\Oracle\VirtualBox")) {
+    if ($d -and (Test-Path (Join-Path $d 'VBoxManage.exe'))) { $VBox = Join-Path $d 'VBoxManage.exe'; break }
+}
+if (-not $VBox) {
+    Aviso "VirtualBox no está instalado."
+    if (Get-Command winget -ErrorAction SilentlyContinue) {
+        Aviso "Instalándolo (Windows pedirá permiso de administrador)..."
+        winget install -e --id Oracle.VirtualBox --accept-package-agreements --accept-source-agreements | Out-Null
+        if (Test-Path "$env:ProgramFiles\Oracle\VirtualBox\VBoxManage.exe") { $VBox = "$env:ProgramFiles\Oracle\VirtualBox\VBoxManage.exe" }
+    }
+    if (-not $VBox) {
+        Start-Process 'https://www.virtualbox.org/wiki/Downloads'
+        throw "Instala VirtualBox y vuelve a abrir Instalar_ArgosOS.bat"
+    }
+}
+
+# La ISO se copia a la carpeta de instalación (así la carpeta del USB se puede quitar)
+$IsoOrigen = Join-Path $Origen 'argos_os.iso'
+$Iso = Join-Path $Destino 'argos_os.iso'
+
+# ¿Existe ya una VM con ese nombre creada por este instalador?
+$vms = & $VBox list vms
+$existe = [bool]($vms | Where-Object { $_ -like "`"$NombreVM`" *" })
+if ($existe) {
+    $marca = & $VBox getextradata $NombreVM 'argos/instalador'
+    if ($marca -notmatch 'si') {
+        # Es una VM tuya hecha a mano: no se toca, se crea otra con otro nombre
+        $NombreVM = 'ArgosOS (instalador)'
+        $existe = [bool]($vms | Where-Object { $_ -like "`"$NombreVM`" *" })
+    }
+}
+
+if ($existe) {
+    $estado = (& $VBox showvminfo $NombreVM --machinereadable | Select-String '^VMState=') -replace '.*="?([^"]*)"?', '$1'
+    if ($estado -eq 'running') {
+        Aviso "La máquina '$NombreVM' ya está abierta. Ciérrala y vuelve a ejecutar el instalador para cambiar la ISO."
+    } else {
+        Copy-Item $IsoOrigen $Iso -Force
+        & $VBox storageattach $NombreVM --storagectl 'IDE' --port 1 --device 0 --type dvddrive --medium $Iso | Out-Null
+        Bien "Máquina '$NombreVM' actualizada con la ISO nueva"
+    }
+} else {
+    Copy-Item $IsoOrigen $Iso -Force
+    & $VBox createvm --name $NombreVM --ostype Other --register | Out-Null
+    & $VBox setextradata $NombreVM 'argos/instalador' 'si'
+    # 256 MB de RAM, red NAT con Intel PRO/1000 MT Desktop (82540EM), que es la que ArgosOS reconoce
+    & $VBox modifyvm $NombreVM --memory 256 --vram 16 --cpus 1 --nic1 nat --nictype1 82540EM --cableconnected1 on --boot1 dvd --boot2 disk --boot3 none --boot4 none
+    & $VBox storagectl $NombreVM --name 'IDE' --add ide --controller PIIX4
+    # Disco de 64 MB donde TIC340FS guarda tus archivos (canal primario, maestro)
+    $Disco = Join-Path $Destino 'argos_disco.vdi'
+    if (-not (Test-Path $Disco)) { & $VBox createmedium disk --filename $Disco --size 64 --format VDI | Out-Null }
+    & $VBox storageattach $NombreVM --storagectl 'IDE' --port 0 --device 0 --type hdd --medium $Disco
+    # La ISO en el canal secundario
+    & $VBox storageattach $NombreVM --storagectl 'IDE' --port 1 --device 0 --type dvddrive --medium $Iso
+    Bien "Máquina '$NombreVM' creada (red NAT + Intel PRO/1000, disco de 64 MB)"
+}
+
+# --------------------------------------------------------------------------
+# 5) Abrir ArgosOS
+# --------------------------------------------------------------------------
+Paso "5/5 Abriendo ArgosOS..."
+& $VBox startvm $NombreVM | Out-Null
+Bien "¡Listo! En ArgosOS entra a Internet -> 5 para comprobar la conexión."
+Write-Host ""
+Write-Host "La próxima vez solo abre la máquina '$NombreVM' en VirtualBox." -ForegroundColor White
