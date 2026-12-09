@@ -115,7 +115,7 @@ paquete: $(ISO)
 	rm -rf $(PAQUETE) $(PAQUETE).zip
 	mkdir -p $(PAQUETE)
 	cp $(ISO) nube/argos_scholar_gateway.py nube/windows/Instalar_ArgosOS.bat \
-	   nube/windows/instalar_argos.ps1 nube/windows/LEEME.txt $(PAQUETE)/
+	   nube/windows/instalar_argos.ps1 nube/windows/LEEME.txt nube/iniciar_pasarela.bat $(PAQUETE)/
 	cd $(BUILD_DIR) && zip -qr ArgosOS_Windows.zip ArgosOS_Windows
 	@echo "Listo: $(PAQUETE).zip (descomprimir y doble clic en Instalar_ArgosOS.bat)"
 

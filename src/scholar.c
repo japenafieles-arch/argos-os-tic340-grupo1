@@ -547,7 +547,7 @@ static int ejecutar_busqueda(const char *query, int page, const char **err_out) 
         return -5;
     }
     if (n < 0) {
-        if (err_out) *err_out = gw_en_nube ? "No responde la pasarela en la nube. Revisa tu Internet o el servidor." : "La pasarela no está encendida en tu PC. Abre iniciar_pasarela.bat en Windows.";
+        if (err_out) *err_out = gw_en_nube ? "No responde la pasarela en la nube. Revisa tu Internet o el servidor." : "La pasarela de tu PC está apagada. En Windows ejecuta Instalar_ArgosOS.bat (carpeta ArgosOS_Windows).";
         return -2;
     }
     if (code != 200) {
@@ -923,8 +923,8 @@ static void cmd_scholar_status(void) {
         if (gw_en_nube) {
             kprint("  La pasarela en la nube no responde. Revisa que el servidor esté encendido.\n");
         } else {
-            kprint("  La pasarela no está encendida en tu PC. En Windows abre:\n");
-            kprint("    C:\\Users\\Public\\argos_nube\\iniciar_pasarela.bat\n");
+            kprint("  La pasarela de tu PC está apagada. En Windows ejecuta una vez:\n");
+            kprint("    Instalar_ArgosOS.bat  (carpeta ArgosOS_Windows)\n");
         }
         kprint("  Para usar otra pasarela: scholar gw <ip:puerto | dominio | auto>\n");
     }
@@ -1026,7 +1026,7 @@ void scholar_abrir_desde_menu(void) {
         kvga_dibujar_caja(8, 8, 64, 9, 0x1F, 0x1C);
         kvga_texto_en(11, 10, 0x1E, "No se pudo completar la búsqueda:");
         dibujar_envuelto(11, 11, 58, 2, 0x1F, err ? err : "Sin resultados.");
-        kvga_texto_en(11, 14, 0x17, gw_en_nube ? "Verifica tu conexión a Internet o intenta de nuevo en unos segundos." : "Inicia la pasarela en tu PC o configura una pasarela en la nube.");
+        kvga_texto_en(11, 14, 0x17, gw_en_nube ? "Revisa tu Internet o intenta de nuevo en unos segundos." : "Después vuelve a intentar la búsqueda.");
         kvga_texto_en(11, 15, 0x1B, "Pulsa cualquier tecla para volver al Menú Principal...");
         kset_cursor(11, 15);
         teclado_getkey();

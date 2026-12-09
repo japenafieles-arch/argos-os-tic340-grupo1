@@ -17,3 +17,5 @@ instalador intenta instalarlo (Windows pedirá permiso de administrador).
 
 Para quitar el arranque automático de la pasarela: Win+R, escribe
 shell:startup y borra "ArgosOS Pasarela.vbs".
+Alternativa manual: si no quieres instalar nada, doble clic en
+iniciar_pasarela.bat y deja esa ventana abierta mientras usas ArgosOS.
