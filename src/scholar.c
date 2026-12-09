@@ -1,7 +1,7 @@
 /*
  * Modulo 6: Motor de Busqueda Academico vinculado con Google Academico
  *  - Utiliza la pila TCP/IP + HTTP/1.1 real de ARGOS OS (net_http_get)
- *  - Se conecta a la pasarela HTTP->HTTPS del host (por defecto 10.0.2.2:8080 en VirtualBox NAT)
+ *  - Se conecta a la pasarela HTTP->HTTPS del host (por defecto 10.0.2.2:47810 en VirtualBox NAT)
  *  - Interfaz interactiva 80x25: navegar resultados, ver resumen/enlace/APA,
  *    copiar cita al portapapeles (Ctrl+V) y guardar citas en TIC340FS
  */
@@ -42,12 +42,19 @@ extern const char *kernel_usuario_corto(void);
 #define SCHOLAR_DEFAULT_HOST "auto"
 #endif
 #ifndef SCHOLAR_DEFAULT_PORT
-#define SCHOLAR_DEFAULT_PORT 8080
+#define SCHOLAR_DEFAULT_PORT 47810
 #endif
 
 static char     gw_host[64] = "10.0.2.2";
-static uint16_t gw_port     = 8080;
-static char     gw_label[80] = "10.0.2.2:8080";
+static uint16_t gw_port     = 47810;
+static char     gw_label[80] = "10.0.2.2:47810";
+
+/* Puertos donde puede estar la pasarela en tu PC, en orden. Se usa un puerto
+ * poco común (47810) porque el 8080 lo suelen ocupar otros programas; si está
+ * ocupado, la pasarela usa el siguiente. 8080 queda al final por compatibilidad
+ * con pasarelas antiguas. */
+static const uint16_t puertos_locales[] = { 47810, 47811, 47812, 8080 };
+#define N_PUERTOS_LOCALES ((int)(sizeof(puertos_locales) / sizeof(puertos_locales[0])))
 static int      gw_en_nube  = 0;
 
 static char           rx_buf[SCHOLAR_RX_SZ];
@@ -127,7 +134,7 @@ static void ip_a_str(uint32_t ip, char *out) {
  *   1) El archivo pasarela.cfg de la raíz (lo escribe "scholar gw" o el menú).
  *   2) El host fijado al compilar (make SCHOLAR_HOST=...).
  *   3) Modo "auto": la puerta de enlace que dio el DHCP (en VirtualBox NAT y
- *      QEMU es 10.0.2.2, que es tu propio PC) en el puerto 8080.
+ *      QEMU es 10.0.2.2, que es tu propio PC) en el puerto 47810 (o 47811, 47812...).
  */
 #define PASARELA_CFG "pasarela.cfg"
 
@@ -151,7 +158,7 @@ static int s_es_local(const char *h) {
 }
 
 /* Separa "host[:puerto]" en sus partes. Devuelve 0 si es válido.
- * Sin puerto: 8080 para direcciones locales (pasarela en tu PC) y 80 para la nube. */
+ * Sin puerto: 47810 para direcciones locales (pasarela en tu PC) y 80 para la nube. */
 static int parsear_host_puerto(const char *txt, char *host, int max_host, uint16_t *port) {
     while (*txt == ' ') txt++;
     int hi = 0;
@@ -159,7 +166,7 @@ static int parsear_host_puerto(const char *txt, char *host, int max_host, uint16
         host[hi++] = *txt++;
     host[hi] = '\0';
     if (!host[0]) return -1;
-    *port = s_es_local(host) ? 8080 : 80;
+    *port = s_es_local(host) ? 47810 : 80;
     if (*txt == ':') {
         txt++;
         uint32_t v = 0;
@@ -176,7 +183,7 @@ static void usar_modo_auto(void) {
     uint32_t gw = net_mi_gw();
     if (gw != 0) ip_a_str(gw, gw_host);
     else s_scpy(gw_host, "10.0.2.2", sizeof(gw_host));
-    gw_port = 8080;
+    gw_port = puertos_locales[0];
     gw_en_nube = 0;
 }
 
@@ -206,7 +213,7 @@ void scholar_init(void) {
 }
 
 /* Cambia la pasarela desde el menú o la consola y la guarda en pasarela.cfg.
- * texto: "auto", "10.0.2.2:8080", "mi-app.fly.dev", etc.
+ * texto: "auto", "10.0.2.2:47810", "mi-app.fly.dev", etc.
  * Devuelve 0 si se aplicó (aunque no se pudiera guardar: ver *err_out). */
 int scholar_configurar_pasarela(const char *texto, const char **err_out) {
     if (err_out) *err_out = 0;
@@ -238,20 +245,45 @@ int scholar_configurar_pasarela(const char *texto, const char **err_out) {
     return 0;
 }
 
-/* Respaldo: si la pasarela de la nube no responde, probar la del PC
- * (modo auto, 10.0.2.2:8080). Si responde, se usa durante esta sesión
- * sin tocar pasarela.cfg. Devuelve 0 si se cambió al respaldo. */
+/* 1 si el texto (de largo n) contiene el patrón */
+static int s_contiene(const char *s, int n, const char *pat) {
+    int m = s_slen(pat);
+    for (int i = 0; i + m <= n; i++) {
+        int k = 0;
+        while (k < m && s[i + k] == pat[k]) k++;
+        if (k == m) return 1;
+    }
+    return 0;
+}
+
+/* 1 si en host:puerto responde de verdad una pasarela de ARGOS.
+ * No basta con que algo conteste: otro programa del PC podría usar ese puerto,
+ * por eso se exige que /health diga "ARGOS". */
+static int es_pasarela_argos(const char *h, uint16_t p) {
+    int code = 0;
+    int n = net_http_get(h, p, "/health", rx_buf, 1024, &code);
+    return n > 0 && code == 200 && s_contiene(rx_buf, n, "ARGOS");
+}
+
+/* Busca la pasarela en tu PC (puerta de enlace del DHCP, 10.0.2.2) probando
+ * los puertos de puertos_locales[]. Se usa si la de la nube no responde, o si
+ * la del PC cambió de puerto. Si la encuentra, la usa durante esta sesión sin
+ * tocar pasarela.cfg. Devuelve 0 si la encontró. */
 int scholar_respaldo_local(void) {
-    if (!gw_en_nube || !net_tiene_ip()) return -1;
+    if (!net_tiene_ip()) return -1;
     char h[16];
     uint32_t gw = net_mi_gw();
     if (gw != 0) ip_a_str(gw, h); else s_scpy(h, "10.0.2.2", sizeof(h));
-    int code = 0;
-    int n = net_http_get(h, 8080, "/health", rx_buf, 1024, &code);
-    if (n > 0 && code == 200) {
-        usar_modo_auto();
-        actualizar_gw_label();
-        return 0;
+    for (int i = 0; i < N_PUERTOS_LOCALES; i++) {
+        uint16_t p = puertos_locales[i];
+        if (!gw_en_nube && gw_port == p && s_igual(gw_host, h)) continue;  /* ya probado */
+        if (es_pasarela_argos(h, p)) {
+            s_scpy(gw_host, h, sizeof(gw_host));
+            gw_port = p;
+            gw_en_nube = 0;
+            actualizar_gw_label();
+            return 0;
+        }
     }
     return -1;
 }
@@ -538,8 +570,8 @@ static int ejecutar_busqueda(const char *query, int page, const char **err_out) 
 
     int code = 0;
     int n = net_http_get_ex(gw_host, gw_port, ruta, rx_buf, SCHOLAR_RX_SZ, &code, 1);
-    if (n < 0 && n != -5 && scholar_respaldo_local() == 0) {
-        /* La nube no respondió pero la pasarela del PC sí: reintentar allí */
+    if (((n < 0 && n != -5) || (n > 0 && code != 200)) && scholar_respaldo_local() == 0) {
+        /* No respondió (o respondió otro programa): reintentar con la pasarela encontrada */
         n = net_http_get_ex(gw_host, gw_port, ruta, rx_buf, SCHOLAR_RX_SZ, &code, 1);
     }
     if (n == -5) {
@@ -913,10 +945,8 @@ static void cmd_scholar_status(void) {
 
     kset_color(0x0B); kprint("  Conexión : ");
     kset_color(0x07); kprint("Probando /health...\n");
-    int code = 0;
-    int n = net_http_get(gw_host, gw_port, "/health", rx_buf, 1024, &code);
-    if (n > 0 && code == 200) {
-        kset_color(0x0A); kprint("  Estado   : EN LÍNEA (HTTP 200) - Pasarela lista para Google Académico\n");
+    if (scholar_probar_salud() == 0) {
+        kset_color(0x0A); kprint("  Estado   : EN LÍNEA - Pasarela lista en "); kprint(gw_label); kprint("\n");
     } else {
         kset_color(0x0C); kprint("  Estado   : SIN RESPUESTA\n");
         kset_color(0x07);
@@ -937,7 +967,7 @@ static void cmd_scholar_gw(const char *arg) {
         kprint("Pasarela actual: "); kprint(gw_label);
         kprint(gw_en_nube ? "  (en la nube)\n" : "  (local, en tu PC)\n");
         kprint("Uso: scholar gw <ip[:puerto]> | <dominio[:puerto]> | auto\n");
-        kprint("  ej: scholar gw 10.0.2.2:8080     scholar gw 129.146.10.20\n");
+        kprint("  ej: scholar gw 10.0.2.2:47810    scholar gw 129.146.10.20\n");
         return;
     }
     const char *err = 0;
@@ -1003,9 +1033,7 @@ int scholar_probar_salud(void) {
         if (net_dhcp(1) == 0) scholar_init();
     }
     if (!net_tiene_ip()) return -1;
-    int code = 0;
-    int n = net_http_get(gw_host, gw_port, "/health", rx_buf, 1024, &code);
-    if (n > 0 && code == 200) return 0;
+    if (es_pasarela_argos(gw_host, gw_port)) return 0;
     return (scholar_respaldo_local() == 0) ? 0 : -2;
 }
 
@@ -1026,7 +1054,7 @@ void scholar_abrir_desde_menu(void) {
         kvga_dibujar_caja(8, 8, 64, 9, 0x1F, 0x1C);
         kvga_texto_en(11, 10, 0x1E, "No se pudo completar la búsqueda:");
         dibujar_envuelto(11, 11, 58, 2, 0x1F, err ? err : "Sin resultados.");
-        kvga_texto_en(11, 14, 0x17, gw_en_nube ? "Revisa tu Internet o intenta de nuevo en unos segundos." : "Después vuelve a intentar la búsqueda.");
+        kvga_texto_en(11, 14, 0x17, gw_en_nube ? "Revisa tu Internet o intenta de nuevo en unos segundos." : "Prueba con otras palabras o intenta de nuevo.");
         kvga_texto_en(11, 15, 0x1B, "Pulsa cualquier tecla para volver al Menú Principal...");
         kset_cursor(11, 15);
         teclado_getkey();

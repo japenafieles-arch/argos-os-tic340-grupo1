@@ -83,7 +83,8 @@ hace falta este paso una vez por computadora.
 2. En Windows, doble clic en `C:\Users\Public\argos_nube\iniciar_pasarela.bat`
    y dejar la ventana abierta (necesita Python 3).
 3. La VM debe tener la red en **NAT** con adaptador **Intel PRO/1000**: así ARGOS
-   ve al PC como `10.0.2.2` y usa el puerto 8080.
+   ve al PC como `10.0.2.2`. La pasarela usa el puerto 47810 (o 47811/47812 si está
+   ocupado; el 8080 se evitó porque otros programas lo usan) y ArgosOS la busca sola.
 
 **Opción B – pasarela en la nube (Oracle Cloud, recomendada):** seguir
 `nube/oracle/GUIA_ORACLE.md` y compilar con `make SCHOLAR_HOST=IP_DEL_SERVIDOR`.

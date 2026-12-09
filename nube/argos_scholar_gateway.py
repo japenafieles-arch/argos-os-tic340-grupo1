@@ -20,6 +20,7 @@ import math
 import os
 import re
 import shutil
+import socket
 import ssl
 import subprocess
 import sys
@@ -43,7 +44,10 @@ HAS_YTDLP = shutil.which("yt-dlp") is not None
 # Dirección donde escucha. En Windows el instalador usa 127.0.0.1 (solo este PC):
 # VirtualBox en NAT llega igual por 10.0.2.2 y Windows no muestra aviso del firewall.
 HOST = os.environ.get("ARGOS_HOST", "0.0.0.0")
-PORT = int(os.environ.get("PORT", "8080"))
+# Puerto 47810 por defecto (el 8080 suele estar ocupado por otros programas).
+# Si está ocupado se prueba 47811 y 47812: ARGOS busca la pasarela en esos tres.
+PORT = int(os.environ.get("PORT", "47810"))
+PUERTOS_RESPALDO = [47810, 47811, 47812]
 MAX_RESULTS = 6
 TIMEOUT_SCHOLAR = 5
 TIMEOUT_API = 7
@@ -1789,6 +1793,35 @@ class ArgosGatewayHandler(BaseHTTPRequestHandler):
         pass
 
 
+class ServidorArgos(ThreadingHTTPServer):
+    # En Windows, SO_REUSEADDR deja que dos programas escuchen en el mismo puerto
+    # y el tráfico llega a cualquiera de los dos. Se desactiva y se pide el puerto
+    # en exclusiva, así se detecta de verdad si está ocupado.
+    allow_reuse_address = (os.name != "nt")
+
+    def server_bind(self):
+        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
+def puerto_en_uso(p):
+    """Devuelve None si el puerto está libre, "argos" si ya hay una pasarela de
+    ARGOS en él, u "otro" si lo usa otro programa."""
+    try:
+        with socket.create_connection(("127.0.0.1", p), timeout=0.7):
+            pass
+    except OSError:
+        return None
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{p}/health", timeout=2) as r:
+            if b"ARGOS" in r.read(200):
+                return "argos"
+    except Exception:
+        pass
+    return "otro"
+
+
 def main():
     puerto = PORT
     if len(sys.argv) > 1:
@@ -1796,7 +1829,25 @@ def main():
             puerto = int(sys.argv[1])
         except ValueError:
             pass
-    srv = ThreadingHTTPServer((HOST, puerto), ArgosGatewayHandler)
+    srv = None
+    candidatos = [puerto] + [p for p in PUERTOS_RESPALDO if p != puerto]
+    for p in candidatos:
+        uso = puerto_en_uso(p)
+        if uso == "argos":
+            print(f"[ARGOS-GW] Ya hay una pasarela de ARGOS encendida en el puerto {p}. No hace falta otra.", flush=True)
+            sys.exit(0)
+        if uso == "otro":
+            print(f"[ARGOS-GW] Otro programa usa el puerto {p}. Probando otro...", flush=True)
+            continue
+        try:
+            srv = ServidorArgos((HOST, p), ArgosGatewayHandler)
+            puerto = p
+            break
+        except OSError as e:
+            print(f"[ARGOS-GW] El puerto {p} está ocupado o bloqueado ({e}). Probando otro...", flush=True)
+    if srv is None:
+        print("[ARGOS-GW] No hay puerto libre. ¿Ya hay otra pasarela abierta? Ciérrala e intenta de nuevo.", flush=True)
+        sys.exit(1)
     print("===================================================================", flush=True)
     print("  ARGOS OS - Pasarela Internet v4.3 (Paginación + YouTube HD 16:9 DAC)", flush=True)
     print(f"  Escuchando en http://{HOST}:{puerto}", flush=True)

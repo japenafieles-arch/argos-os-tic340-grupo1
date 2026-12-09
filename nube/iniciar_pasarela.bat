@@ -4,7 +4,7 @@ REM  ARGOS OS - Encender la pasarela de Internet en Windows
 REM
 REM  ARGOS no tiene HTTPS, asi que no puede entrar directo a Google Academico
 REM  ni a YouTube. Esta pasarela (argos_scholar_gateway.py) corre en tu PC,
-REM  recibe los pedidos de ARGOS por HTTP en el puerto 8080 y los reenvia por
+REM  recibe los pedidos de ARGOS por HTTP en el puerto 47810 y los reenvia por
 REM  HTTPS. En VirtualBox (red NAT) ARGOS ve a tu PC como 10.0.2.2.
 REM
 REM  Uso: doble clic en este archivo y dejar la ventana abierta mientras
@@ -38,7 +38,7 @@ where ffmpeg >nul 2>nul || echo Aviso: falta ffmpeg. Para video fluido instala c
 REM 3b) Agregar al PATH la carpeta donde pip deja yt-dlp.exe (si no, la pasarela no lo ve)
 for /f "usebackq delims=" %%i in (`%PY% -c "import sysconfig;print(sysconfig.get_path('scripts','nt_user'))"`) do set "PATH=%%i;%PATH%"
 
-REM 4) Encender la pasarela en el puerto 8080, solo para este PC (127.0.0.1):
+REM 4) Encender la pasarela en el puerto 47810 (o 47811/47812 si esta ocupado), solo para este PC (127.0.0.1):
 REM    VirtualBox en NAT llega por 10.0.2.2 y Windows no muestra aviso de firewall.
 REM    Si usas VirtualBox 7, la VM debe tener activado "localhost reachable":
 REM    VBoxManage modifyvm "NOMBRE_DE_TU_VM" --nat-localhostreachable1 on
@@ -46,7 +46,7 @@ echo.
 echo  Pasarela de ARGOS encendida. Deja esta ventana abierta.
 echo  En ARGOS ve a Internet -^> 5. Verificar conexion.
 echo.
-set PORT=8080
+set PORT=47810
 set ARGOS_HOST=127.0.0.1
 %PY% argos_scholar_gateway.py
 pause

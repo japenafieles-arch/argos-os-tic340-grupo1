@@ -3,7 +3,7 @@
 #  Makefile: compila el kernel (kernel.elf) y la imagen arrancable (ISO)
 #
 #  Uso rápido:
-#    make                 -> compila kernel e ISO (pasarela en modo "auto")
+#    make                 -> compila kernel e ISO (pasarela en modo "auto", puerto 47810)
 #    make kernel          -> solo build/kernel.elf
 #    make run             -> arranca la ISO en QEMU
 #    make windows         -> copia la ISO y la pasarela a C:\Users\Public (WSL)
@@ -37,7 +37,7 @@ LDFLAGS := -m elf_i386 -T linker.ld
 # Si se indica un host y no un puerto, se usa el puerto 80 (como en el .sh).
 SCHOLAR_HOST ?= auto
 ifeq ($(SCHOLAR_HOST),auto)
-SCHOLAR_PORT ?= 8080
+SCHOLAR_PORT ?= 47810
 else
 SCHOLAR_PORT ?= 80
 endif

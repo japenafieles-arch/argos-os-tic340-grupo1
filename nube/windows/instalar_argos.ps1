@@ -99,7 +99,7 @@ $vbs = @"
 ' ARGOS OS - enciende la pasarela de Internet sin mostrar ventanas
 Set sh = CreateObject("WScript.Shell")
 sh.Environment("Process")("ARGOS_HOST") = "127.0.0.1"
-sh.Environment("Process")("PORT") = "8080"
+sh.Environment("Process")("PORT") = "47810"
 sh.Environment("Process")("PATH") = "$Scripts;" & sh.Environment("Process")("PATH")
 sh.CurrentDirectory = "$Destino"
 sh.Run """$Python"" -u ""$Gateway""", 0, False
@@ -113,17 +113,23 @@ Copy-Item $Lanzador (Join-Path $Inicio 'ArgosOS Pasarela.vbs') -Force
 Bien "Se encenderá sola cada vez que inicies Windows"
 
 # ¿Ya está encendida? Si no, encenderla ahora
+# Devuelve el puerto donde responde una pasarela de ARGOS (47810-47812), o $null.
+# Se exige que /health diga "ARGOS": otro programa podría usar el mismo puerto.
 function Pasarela-Activa {
-    try {
-        $r = Invoke-WebRequest -Uri 'http://127.0.0.1:8080/health' -UseBasicParsing -TimeoutSec 3
-        return ($r.StatusCode -eq 200)
-    } catch { return $false }
+    foreach ($p in 47810, 47811, 47812) {
+        try {
+            $r = Invoke-WebRequest -Uri "http://127.0.0.1:$p/health" -UseBasicParsing -TimeoutSec 2
+            if ($r.StatusCode -eq 200 -and $r.Content -match 'ARGOS') { return $p }
+        } catch {}
+    }
+    return $null
 }
 if (-not (Pasarela-Activa)) {
     Start-Process -FilePath 'wscript.exe' -ArgumentList "`"$Lanzador`""
     for ($i = 0; $i -lt 15 -and -not (Pasarela-Activa); $i++) { Start-Sleep -Seconds 1 }
 }
-if (Pasarela-Activa) { Bien "Pasarela encendida en http://127.0.0.1:8080" }
+$PuertoGw = Pasarela-Activa
+if ($PuertoGw) { Bien "Pasarela encendida en http://127.0.0.1:$PuertoGw" }
 else { Aviso "La pasarela no respondió todavía; ArgosOS lo volverá a intentar." }
 
 # --------------------------------------------------------------------------

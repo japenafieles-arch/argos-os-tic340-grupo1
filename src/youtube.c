@@ -553,7 +553,7 @@ static int yt_ejecutar_busqueda(const char *query, int page, const char **err_ou
 
     int code = 0;
     int n = net_http_get_ex(scholar_gateway_host(), scholar_gateway_port(), ruta, yt_rx_buf, YT_RX_SZ, &code, 1);
-    if (n < 0 && n != -5 && scholar_respaldo_local() == 0) {
+    if (((n < 0 && n != -5) || (n > 0 && code != 200 && code != 404)) && scholar_respaldo_local() == 0) {
         /* Respaldo: la nube no respondió, probar con la pasarela del PC */
         n = net_http_get_ex(scholar_gateway_host(), scholar_gateway_port(), ruta, yt_rx_buf, YT_RX_SZ, &code, 1);
     }
