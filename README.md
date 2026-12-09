@@ -95,6 +95,19 @@ Internet → *5. Verificar conexión* revisa paso a paso tarjeta, IP (DHCP), DNS
 pasarela, y dice qué hacer. La pasarela elegida se guarda en `pasarela.cfg`
 (escribe `auto` para volver a la del PC).
 
+## Navegador web de texto y lector de PDF (Módulo 10)
+
+- Internet → *2. Navegador Web en Texto* o el comando `web <búsqueda>`
+  (`web ir es.wikipedia.org/wiki/Linux` abre una dirección).
+- La pasarela busca (DuckDuckGo, Bing o Wikipedia), descarga la página y la
+  convierte en texto de 78 columnas por pantallas de 20 líneas
+  (`/web/search`, `/web/read`). Los enlaces aparecen como `[n]`.
+- Teclas: AvPág/RePág, L (abrir enlace n), B (volver), D (ir a dirección),
+  G (guardar el texto en un archivo de hasta 4 KB), ESC.
+- En Google Académico, la tecla **P** baja el PDF del artículo (enlace [PDF]
+  de Scholar, OpenAlex, Crossref o `citation_pdf_url` de la página) y lo lee
+  con el mismo lector. La pasarela usa `pypdf` para sacar el texto.
+
 ## Mejoras basadas en las clases (diciembre 2026)
 
 Cada mejora está en su propio commit (`git log`) y el código lleva

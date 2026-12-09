@@ -245,9 +245,12 @@ def buscar_google_scholar(query, limit, page=1):
 
     bloques = raw.split('class="gs_ri"')
     resultados = []
-    for blk in bloques[1:]:
+    for idx_blk, blk in enumerate(bloques[1:], start=1):
         if len(resultados) >= limit:
             break
+        # El enlace [PDF] de este resultado está al final del bloque anterior
+        pdfs = re.findall(r'class="gs_or_ggsm"[^>]*>\s*<a[^>]*href="([^"]+)"', bloques[idx_blk - 1])
+        pdf_link = html.unescape(pdfs[-1]) if pdfs else ""
         blk = blk[:6000]
         m_title = re.search(r'<h3[^>]*class="gs_rt"[^>]*>(.*?)</h3>', blk, re.S)
         if not m_title:
@@ -282,6 +285,8 @@ def buscar_google_scholar(query, limit, page=1):
             "year": anio,
             "cites": citas,
             "url": limpiar_texto(link, 140),
+            "link_full": link,
+            "pdf": pdf_link,
             "snippet": snippet,
             "apa": construir_apa(titulo, autores, anio, link),
         })
@@ -347,12 +352,18 @@ def buscar_openalex(query, limit, page=1):
         else:
             snippet = "Artículo indexado en índice académico abierto."
 
+        # PDF de acceso abierto, si OpenAlex lo conoce
+        pdf_link = ((w.get("best_oa_location") or {}).get("pdf_url")
+                    or (w.get("open_access") or {}).get("oa_url") or "")
+
         resultados.append({
             "title": titulo,
             "authors": autores,
             "year": anio,
             "cites": citas,
             "url": limpiar_texto(link, 140),
+            "link_full": link,
+            "pdf": pdf_link,
             "snippet": snippet,
             "apa": construir_apa(titulo, autores, anio, link),
         })
@@ -397,6 +408,8 @@ def buscar_crossref(query, limit, page=1):
         link = it.get("URL") or f"https://scholar.google.com/scholar?q={urllib.parse.quote_plus(titulo)}"
         pub = limpiar_texto(it.get("publisher") or "", 100)
         snippet = limpiar_texto(it.get("abstract") or (f"Editorial: {pub}." if pub else "Registro Crossref."), 220)
+        pdf_link = next((l.get("URL") for l in (it.get("link") or [])
+                         if "pdf" in (l.get("content-type") or "").lower() and l.get("URL")), "")
 
         resultados.append({
             "title": titulo,
@@ -404,6 +417,8 @@ def buscar_crossref(query, limit, page=1):
             "year": anio,
             "cites": citas,
             "url": limpiar_texto(link, 140),
+            "link_full": link,
+            "pdf": pdf_link,
             "snippet": snippet,
             "apa": construir_apa(titulo, autores, anio, link),
         })
@@ -452,6 +467,11 @@ def formatear_respuesta(fuente, resultados, page=1, has_more=False, total_est=0)
         lineas.append(f"URL: {limpiar_texto(r['url'], 140)}")
         lineas.append(f"SNIPPET: {limpiar_texto(r['snippet'], 220)}")
         lineas.append(f"APA: {limpiar_texto(r['apa'], 260)}")
+        # ID corto para leer el artículo en la consola: el PDF si se conoce, si no su página
+        destino = r.get("pdf") or r.get("link_full") or r.get("url") or ""
+        if destino.startswith("http") and "scholar.google." not in destino:
+            lineas.append(f"RID: {nav_id(destino)}")
+            lineas.append(f"HASPDF: {1 if r.get('pdf') else 0}")
     lineas.append("END")
     return "\n".join(lineas) + "\n"
 
@@ -1615,6 +1635,404 @@ def _armar_respuesta_batch(modo, fps, dur, total, start, pal_hex, sub, lote):
 
 
 # ==============================================================================
+#  MODULO 10: NAVEGADOR DE TEXTO Y LECTOR DE PDF
+#  ARGOS no entiende HTTPS ni HTML ni PDF: la pasarela descarga la página o el
+#  PDF, saca solo el texto, lo corta en líneas de 78 columnas y lo entrega por
+#  "pantallas" de 20 líneas. Los enlaces se cambian por números [n] y por un
+#  identificador corto (ID), así ARGOS nunca maneja direcciones largas.
+#
+#  Rutas:
+#    /web/search?q=tema&page=1        -> resultados de búsqueda (DuckDuckGo, Bing o Wikipedia)
+#    /web/read?id=ID&p=1              -> una pantalla de texto de la página
+#    /web/read?url=DIRECCION&p=1      -> igual, con una dirección escrita a mano
+#    /web/read?id=ID&p=1&pdf=1        -> busca el PDF del artículo y lo lee
+# ==============================================================================
+import hashlib
+import textwrap
+import unicodedata
+from html.parser import HTMLParser
+
+try:
+    from pypdf import PdfReader          # pip install pypdf (lector de PDF)
+    HAS_PYPDF = True
+except Exception:
+    HAS_PYPDF = False
+
+NAV_COLS = 78                 # ancho de cada línea de texto en la consola
+NAV_LINEAS = 20               # líneas por pantalla
+NAV_MAX_BYTES = 25 * 1024 * 1024   # tamaño máximo a descargar (PDF grandes)
+NAV_MAX_LINEAS = 6000         # tope de líneas por documento (unas 300 pantallas)
+NAV_RES_POR_PAG = 8           # resultados de búsqueda por página
+
+_nav_ids = OrderedDict()      # ID corto -> dirección completa
+_nav_docs = OrderedDict()     # dirección -> documento ya convertido a texto
+_nav_busquedas = OrderedDict()  # consulta -> lista de resultados
+_nav_lock = threading.Lock()
+
+
+def nav_texto(txt):
+    """Deja solo caracteres que ARGOS puede mostrar: ASCII y letras del español.
+    El resto se cambia por su letra base (é->é, è->e, “->")."""
+    if not txt:
+        return ""
+    txt = html.unescape(str(txt))
+    for k, v in {"–": "-", "—": "-", "−": "-", "•": "*", "·": "*",
+                 "‘": "'", "’": "'", "“": '"', "”": '"', "«": '"',
+                 "»": '"', "…": "...", " ": " ", "​": "", "﻿": "",
+                 "\t": " ", "\r": ""}.items():
+        txt = txt.replace(k, v)
+    permitidos = set("áéíóúñüÁÉÍÓÚÑÜ¿¡º°")
+    out = []
+    for ch in txt:
+        if ch in "\n\x00" or 32 <= ord(ch) < 127 or ch in permitidos:
+            out.append(ch)
+        else:
+            base = unicodedata.normalize("NFKD", ch)
+            base = "".join(c for c in base if 32 <= ord(c) < 127)
+            out.append(base if base else " ")
+    return "".join(out)
+
+
+def nav_id(url):
+    """ID corto (10 letras) para una dirección. ARGOS pide /web/read?id=..."""
+    i = hashlib.sha1(url.encode("utf-8", "replace")).hexdigest()[:10]
+    with _nav_lock:
+        _nav_ids[i] = url
+        _nav_ids.move_to_end(i)
+        while len(_nav_ids) > 20000:
+            _nav_ids.popitem(last=False)
+    return i
+
+
+def nav_url_de_id(i):
+    with _nav_lock:
+        return _nav_ids.get(i)
+
+
+def _host(url):
+    try:
+        return urllib.parse.urlparse(url).netloc
+    except Exception:
+        return ""
+
+
+def _url_corta(url, n=70):
+    u = re.sub(r"^https?://(www\.)?", "", url or "")
+    return u if len(u) <= n else u[: n - 3] + "..."
+
+
+# ---------- Búsqueda web ----------
+
+def _buscar_ddg(q):
+    url = "https://html.duckduckgo.com/html/?" + urllib.parse.urlencode({"q": q, "kl": "es-es"})
+    req = urllib.request.Request(url, headers=BROWSER_HEADERS)
+    with urllib.request.urlopen(req, timeout=8, context=SSL_CTX) as r:
+        raw = r.read().decode("utf-8", "replace")
+    res = []
+    for blk in re.split(r'class="[^"]*result__body', raw)[1:]:
+        m = re.search(r'class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>', blk, re.S)
+        if not m:
+            continue
+        href = html.unescape(m.group(1))
+        if "uddg=" in href:                       # enlace de redirección de DuckDuckGo
+            href = urllib.parse.unquote(urllib.parse.parse_qs(urllib.parse.urlparse(href).query).get("uddg", [""])[0])
+        if href.startswith("//"):
+            href = "https:" + href
+        if not href.startswith("http") or "duckduckgo.com/y.js" in href:
+            continue                              # anuncios
+        ms = re.search(r'class="result__snippet"[^>]*>(.*?)</a>', blk, re.S)
+        res.append((limpiar_texto(m.group(2), 120), href, limpiar_texto(ms.group(1) if ms else "", 230)))
+    return "DuckDuckGo", res
+
+
+def _buscar_bing(q):
+    url = "https://www.bing.com/search?" + urllib.parse.urlencode({"q": q, "setlang": "es", "count": "30"})
+    req = urllib.request.Request(url, headers=BROWSER_HEADERS)
+    with urllib.request.urlopen(req, timeout=8, context=SSL_CTX) as r:
+        raw = r.read().decode("utf-8", "replace")
+    res = []
+    for blk in raw.split('<li class="b_algo"')[1:]:
+        m = re.search(r'<h2[^>]*>\s*<a[^>]*href="([^"]+)"[^>]*>(.*?)</a>', blk, re.S)
+        if not m:
+            continue
+        href = html.unescape(m.group(1))
+        ms = re.search(r'<p[^>]*>(.*?)</p>', blk, re.S)
+        if href.startswith("http"):
+            res.append((limpiar_texto(m.group(2), 120), href, limpiar_texto(ms.group(1) if ms else "", 230)))
+    return "Bing", res
+
+
+def _buscar_wikipedia(q):
+    url = "https://es.wikipedia.org/w/api.php?" + urllib.parse.urlencode(
+        {"action": "query", "list": "search", "srsearch": q, "format": "json", "srlimit": "20"})
+    req = urllib.request.Request(url, headers={"User-Agent": "ARGOS-OS/8.10 (navegador de texto)"})
+    with urllib.request.urlopen(req, timeout=8, context=SSL_CTX) as r:
+        data = json.loads(r.read().decode("utf-8", "replace"))
+    res = []
+    for it in (data.get("query") or {}).get("search", []):
+        t = it.get("title") or ""
+        res.append((limpiar_texto(t, 120), "https://es.wikipedia.org/wiki/" + urllib.parse.quote(t.replace(" ", "_")),
+                    limpiar_texto(it.get("snippet") or "", 230)))
+    return "Wikipedia", res
+
+
+def nav_buscar(q, page=1):
+    clave = q.strip().lower()
+    with _nav_lock:
+        ent = _nav_busquedas.get(clave)
+    if ent and time.time() - ent[0] < CACHE_TTL_SEG:
+        fuente, res = ent[1], ent[2]
+    else:
+        fuente, res = "Sin conexión", []
+        for motor in (_buscar_ddg, _buscar_bing, _buscar_wikipedia):
+            try:
+                fuente, res = motor(q)
+                if res:
+                    break
+            except Exception as e:
+                print(f"[ARGOS-WEB] {motor.__name__} falló: {e}", flush=True)
+        if res:
+            with _nav_lock:
+                _nav_busquedas[clave] = (time.time(), fuente, res)
+                while len(_nav_busquedas) > 100:
+                    _nav_busquedas.popitem(last=False)
+    total = len(res)
+    ini = (page - 1) * NAV_RES_POR_PAG
+    lote = res[ini: ini + NAV_RES_POR_PAG]
+    out = [f"SOURCE: {fuente}", f"PAGE: {page}",
+           f"MORE: {1 if ini + NAV_RES_POR_PAG < total else 0}", f"TOTAL: {total}", f"COUNT: {len(lote)}"]
+    for titulo, url, snip in lote:
+        out += ["---", f"TITLE: {titulo or _host(url)}", f"URL: {_url_corta(url)}",
+                f"ID: {nav_id(url)}", f"SNIPPET: {snip}"]
+    out.append("END")
+    return "\n".join(out) + "\n"
+
+
+# ---------- HTML -> texto ----------
+
+class _HtmlATexto(HTMLParser):
+    """Recorre el HTML y arma texto plano. Salta menús, scripts y estilos.
+    Los títulos van en MAYÚSCULAS, las listas con "* " y los enlaces con [n]."""
+    SALTAR = {"script", "style", "noscript", "svg", "nav", "footer", "header", "aside",
+              "form", "button", "select", "iframe", "template", "head"}
+    BLOQUE = {"p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "section",
+              "article", "blockquote", "pre", "table", "ul", "ol", "dd", "dt", "figcaption", "main"}
+    PARRAFO = {"p", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "pre", "table", "ul", "ol"}
+
+    def __init__(self, base_url):
+        super().__init__(convert_charrefs=True)
+        self.base = base_url
+        self.partes = []
+        self.saltar = 0
+        self.titulo = ""
+        self.en_title = False
+        self.en_h = 0
+        self.links = []            # (numero, url)
+        self.link_actual = None
+        self.pdf_meta = ""
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if tag == "meta" and (a.get("name") or "").lower() == "citation_pdf_url" and a.get("content"):
+            self.pdf_meta = urllib.parse.urljoin(self.base, a["content"])
+        if tag == "title":
+            self.en_title = True
+        if tag in self.SALTAR:
+            self.saltar += 1
+            return
+        if self.saltar:
+            return
+        if tag in self.BLOQUE:
+            self.partes.append("\n")
+        if tag in ("h1", "h2", "h3"):
+            self.en_h += 1
+        if tag == "li":
+            self.partes.append("* ")
+        if tag == "a" and a.get("href"):
+            href = urllib.parse.urljoin(self.base, a["href"].strip())
+            if href.startswith("http") and len(self.links) < 400:
+                self.link_actual = href
+
+    def handle_endtag(self, tag):
+        if tag == "title":
+            self.en_title = False
+        if tag in self.SALTAR:
+            self.saltar = max(0, self.saltar - 1)
+            return
+        if self.saltar:
+            return
+        if tag in ("h1", "h2", "h3"):
+            self.en_h = max(0, self.en_h - 1)
+        if tag in self.PARRAFO:
+            self.partes.append("\n\x00\n")      # \x00 = línea en blanco entre párrafos
+        elif tag in self.BLOQUE:
+            self.partes.append("\n")
+        if tag == "a" and self.link_actual:
+            n = len(self.links) + 1
+            self.links.append((n, self.link_actual))
+            self.partes.append(f"[{n}]")
+            self.link_actual = None
+
+    def handle_data(self, data):
+        if self.en_title:
+            self.titulo += data
+        if self.saltar:
+            return
+        self.partes.append(data.upper() if self.en_h else data)
+
+
+def _envolver(texto):
+    """Corta el texto en líneas de NAV_COLS columnas y quita líneas vacías repetidas."""
+    lineas = []
+    for parrafo in texto.split("\n"):
+        parrafo = re.sub(r"[ \t]+", " ", parrafo).strip()
+        if parrafo == "\x00" or (not parrafo and "\x00" not in texto):
+            # Línea en blanco (una sola, aunque vengan varias seguidas)
+            if lineas and lineas[-1] != "":
+                lineas.append("")
+            continue
+        if not parrafo:
+            continue
+        parrafo = parrafo.replace("\x00", "")
+        lineas.extend(textwrap.wrap(parrafo, NAV_COLS, break_long_words=True, break_on_hyphens=False) or [""])
+        if len(lineas) >= NAV_MAX_LINEAS:
+            lineas = lineas[:NAV_MAX_LINEAS] + ["", "(Documento recortado: es demasiado largo)"]
+            break
+    while lineas and lineas[0] == "":
+        lineas.pop(0)
+    return lineas or ["(La página no tiene texto para mostrar)"]
+
+
+def _descargar(url):
+    req = urllib.request.Request(url, headers=dict(BROWSER_HEADERS, Accept="text/html,application/pdf,*/*;q=0.8"))
+    with urllib.request.urlopen(req, timeout=15, context=SSL_CTX) as r:
+        tipo = (r.headers.get("Content-Type") or "").lower()
+        datos = r.read(NAV_MAX_BYTES + 1)
+        return r.geturl(), tipo, datos
+
+
+def _decodificar_html(datos, tipo):
+    m = re.search(r"charset=([\w-]+)", tipo)
+    if not m:
+        m = re.search(rb'<meta[^>]+charset=["\']?([\w-]+)', datos[:3000], re.I)
+    enc = (m.group(1).decode() if m and isinstance(m.group(1), bytes) else (m.group(1) if m else "utf-8"))
+    try:
+        return datos.decode(enc, "replace")
+    except LookupError:
+        return datos.decode("utf-8", "replace")
+
+
+def _pdf_a_lineas(datos):
+    if not HAS_PYPDF:
+        return "PDF", ["No se puede leer el PDF: falta la librería pypdf en la pasarela.",
+                       "Arreglo: vuelve a ejecutar Instalar_ArgosOS.bat (o: py -m pip install --user pypdf)."]
+    lector = PdfReader(io.BytesIO(datos))
+    titulo = ""
+    try:
+        titulo = (lector.metadata.title or "") if lector.metadata else ""
+    except Exception:
+        pass
+    trozos = []
+    for i, pag in enumerate(lector.pages):
+        try:
+            t = pag.extract_text() or ""
+        except Exception:
+            t = ""
+        # Unir líneas cortadas a mitad de frase (en el PDF cada renglón viene separado)
+        t = re.sub(r"-\n(?=[a-záéíóúñ])", "", t)
+        t = re.sub(r"(?<![.:;!?])\n(?!\n)", " ", t)
+        trozos.append(f"\n--- Página {i + 1} de {len(lector.pages)} ---\n{t}\n")
+        if sum(len(x) for x in trozos) > NAV_MAX_LINEAS * NAV_COLS:
+            trozos.append("\n(PDF recortado: es demasiado largo)\n")
+            break
+    lineas = _envolver(nav_texto("".join(trozos)))
+    if len(lineas) < 4:
+        lineas += ["", "Este PDF casi no tiene texto (puede ser una imagen escaneada)."]
+    return nav_texto(titulo) or "Documento PDF", lineas
+
+
+def _buscar_pdf_en_html(html_txt, base, parser):
+    """En la página de un artículo, encuentra el enlace a su PDF."""
+    if parser.pdf_meta:
+        return parser.pdf_meta
+    if "arxiv.org/abs/" in base:
+        return base.replace("/abs/", "/pdf/")
+    for m in re.finditer(r'href="([^"]+)"', html_txt):
+        h = html.unescape(m.group(1))
+        hl = h.lower()
+        if hl.endswith(".pdf") or "/pdf/" in hl or "type=pdf" in hl or "download" in hl and "pdf" in hl:
+            return urllib.parse.urljoin(base, h)
+    return ""
+
+
+def nav_obtener_doc(url, quiere_pdf=False):
+    """Descarga y convierte (con caché). Devuelve dict con titulo, tipo, lineas, links."""
+    clave = ("PDF|" if quiere_pdf else "") + url
+    with _nav_lock:
+        ent = _nav_docs.get(clave)
+        if ent and time.time() - ent[0] < CACHE_TTL_SEG:
+            _nav_docs.move_to_end(clave)
+            return ent[1]
+
+    final, tipo, datos = _descargar(url)
+    if len(datos) > NAV_MAX_BYTES:
+        doc = {"titulo": "Archivo muy grande", "tipo": "WEB", "url": final, "links": [],
+               "lineas": ["El archivo pasa de 25 MB y no se puede mostrar en la consola."]}
+    elif "pdf" in tipo or datos[:5] == b"%PDF-":
+        titulo, lineas = _pdf_a_lineas(datos)
+        doc = {"titulo": titulo, "tipo": "PDF", "url": final, "links": [], "lineas": lineas}
+    else:
+        html_txt = _decodificar_html(datos, tipo)
+        p = _HtmlATexto(final)
+        try:
+            p.feed(html_txt)
+        except Exception:
+            pass
+        if quiere_pdf:
+            pdf = _buscar_pdf_en_html(html_txt, final, p)
+            if pdf and pdf != url:
+                try:
+                    return nav_obtener_doc(pdf, quiere_pdf=False)
+                except Exception as e:
+                    print(f"[ARGOS-WEB] No se pudo bajar el PDF {pdf}: {e}", flush=True)
+        lineas = _envolver(nav_texto("".join(p.partes)))
+        if quiere_pdf:
+            lineas = ["(No se encontró un PDF libre de este artículo. Se muestra su página web.)", ""] + lineas
+        doc = {"titulo": nav_texto(p.titulo).strip() or _host(final), "tipo": "WEB", "url": final,
+               "links": p.links, "lineas": lineas}
+    with _nav_lock:
+        _nav_docs[clave] = (time.time(), doc)
+        while len(_nav_docs) > 30:
+            _nav_docs.popitem(last=False)
+    return doc
+
+
+def nav_leer(url, pantalla=1, quiere_pdf=False):
+    try:
+        doc = nav_obtener_doc(url, quiere_pdf)
+    except Exception as e:
+        doc = {"titulo": "No se pudo abrir la página", "tipo": "WEB", "url": url, "links": [],
+               "lineas": ["No se pudo descargar esta dirección:", _url_corta(url, 76), "",
+                          f"Motivo: {limpiar_texto(str(getattr(e, 'reason', '') or e) or type(e).__name__, 200)}"]}
+    lineas = doc["lineas"]
+    total = max(1, (len(lineas) + NAV_LINEAS - 1) // NAV_LINEAS)
+    pantalla = max(1, min(pantalla, total))
+    trozo = lineas[(pantalla - 1) * NAV_LINEAS: pantalla * NAV_LINEAS]
+    # Enlaces que aparecen en esta pantalla, con su ID corto
+    nums = set(int(n) for n in re.findall(r"\[(\d+)\]", "\n".join(trozo)))
+    out = [f"TITLE: {limpiar_texto(doc['titulo'], 76)}", f"KIND: {doc['tipo']}",
+           f"URL: {_url_corta(doc['url'])}", f"SELF: {nav_id(doc['url'])}",
+           f"PAGE: {pantalla}", f"PAGES: {total}"]
+    for n, u in doc["links"]:
+        if n in nums:
+            out.append(f"LINK: {n} {nav_id(u)}")
+    out.append("TEXT")
+    out += [l[:NAV_COLS] for l in trozo]
+    out.append("END")
+    return "\n".join(out) + "\n"
+
+
+# ==============================================================================
 #  SERVIDOR HTTP MULTIUSUARIO
 # ==============================================================================
 
@@ -1821,7 +2239,7 @@ class ArgosGatewayHandler(BaseHTTPRequestHandler):
             self.enviar_texto(200, _argos_diccionario(_w, _lg))
             return
         if parsed.path in ("/", "/health"):
-            caps = f"PIL={'SI' if HAS_PIL else 'NO'} FFMPEG={'SI' if HAS_FFMPEG else 'NO'} YTDLP={'SI' if HAS_YTDLP else 'NO'} JS={'SI' if HAS_JS else 'NO'}"
+            caps = f"PIL={'SI' if HAS_PIL else 'NO'} FFMPEG={'SI' if HAS_FFMPEG else 'NO'} YTDLP={'SI' if HAS_YTDLP else 'NO'} JS={'SI' if HAS_JS else 'NO'} PDF={'SI' if HAS_PYPDF else 'NO'}"
             self.enviar_texto(200, f"OK ARGOS-GATEWAY v4.3 (Scholar + YouTube HD 16:9 + Paginacion | {caps})\n")
             return
 
@@ -1875,7 +2293,41 @@ class ArgosGatewayHandler(BaseHTTPRequestHandler):
             self.enviar_texto(200, body)
             return
 
-        self.enviar_texto(404, "Rutas: /health | /search?q=tema | /yt/search?q=tema | /yt/batch?v=ID\n")
+        if parsed.path == "/web/search":
+            q = (qs.get("q") or [""])[0].strip()
+            try:
+                page = max(1, min(int((qs.get("page") or ["1"])[0]), 20))
+            except ValueError:
+                page = 1
+            if not q:
+                self.enviar_texto(400, "ERROR: falta parametro q\n")
+                return
+            print(f"[ARGOS-WEB] Buscando '{q}' p={page}", flush=True)
+            self.enviar_texto(200, nav_buscar(q, page))
+            return
+
+        if parsed.path == "/web/read":
+            ident = (qs.get("id") or [""])[0].strip()
+            url = (qs.get("url") or [""])[0].strip()
+            if ident:
+                url = nav_url_de_id(ident) or ""
+                if not url:
+                    self.enviar_texto(200, "TITLE: Enlace caducado\nKIND: WEB\nURL: -\nSELF: -\nPAGE: 1\nPAGES: 1\nTEXT\n"
+                                           "Este enlace ya no está en la memoria de la pasarela (se reinició).\n"
+                                           "Vuelve a hacer la búsqueda.\nEND\n")
+                    return
+            if url and not url.startswith("http"):
+                url = "https://" + url            # el usuario escribió "es.wikipedia.org/..."
+            try:
+                pant = max(1, int((qs.get("p") or ["1"])[0]))
+            except ValueError:
+                pant = 1
+            quiere_pdf = (qs.get("pdf") or ["0"])[0] == "1"
+            print(f"[ARGOS-WEB] Leyendo {url} pantalla={pant}{' (PDF)' if quiere_pdf else ''}", flush=True)
+            self.enviar_texto(200, nav_leer(url, pant, quiere_pdf))
+            return
+
+        self.enviar_texto(404, "Rutas: /health | /search?q=tema | /yt/search?q=tema | /yt/batch?v=ID | /web/search?q= | /web/read?id=\n")
 
     def log_message(self, fmt, *args):
         pass
@@ -1946,6 +2398,7 @@ def main():
         faltan = [n for n, ok in (("ffmpeg", HAS_FFMPEG), ("yt-dlp", HAS_YTDLP), ("deno", HAS_JS)) if not ok]
         print(f"  YouTube: falta {', '.join(faltan)} -> se verá como GIF (storyboard).", flush=True)
         print('  Arreglo: py -m pip install --user -U "yt-dlp[default]" imageio-ffmpeg deno', flush=True)
+    print(f"  Lector de PDF: {'listo' if HAS_PYPDF else 'falta pypdf (py -m pip install --user pypdf)'}", flush=True)
     print("===================================================================", flush=True)
     try:
         srv.serve_forever()

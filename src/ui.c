@@ -19,6 +19,7 @@
 #include "apps.h"
 #include "juegos.h"
 #include "youtube.h"
+#include "navegador.h"
 
 #define COLS 80
 #define MAX_HITS_UI 32
@@ -780,7 +781,7 @@ static void ui_ajustes(void) {
                     if (scholar_probar_salud() == 0)
                         u_scpy(aviso, "¡Conectado! Internet y Google Académico en línea.", sizeof(aviso));
                     else
-                        u_scpy(aviso, "IP obtenida, pero la pasarela no responde. Usa Internet -> 5.", sizeof(aviso));
+                        u_scpy(aviso, "IP obtenida, pero la pasarela no responde. Usa Internet -> 6.", sizeof(aviso));
                 } else {
                     u_scpy(aviso, "No se pudo obtener IP. Revisa VirtualBox -> Red -> NAT.", sizeof(aviso));
                 }
@@ -1292,16 +1293,20 @@ static void ui_diagnostico_red(void) {
 static void ui_menu_internet(void) {
     int sel = 0;
     char aviso[76] = "";
-    static const char * const ops[6] = {
-        "1. Buscar en Google Académico (Artículos y APA)",
-        "2. Ver Videos en YouTube",
-        "3. Diccionario Escolar (Español / Inglés)",
-        "4. Traductor Rápido (Español / Inglés)",
-        "5. Verificar conexión a Internet",
-        "6. Volver al Menú Principal"
+    /* N_OPS opciones; el navegador web (Modulo 10) es la número 2 */
+    #define N_OPS 7
+    static const char * const ops[N_OPS] = {
+        "1. Buscar en Google Académico (Artículos, APA y PDF)",
+        "2. Navegador Web en Texto (Buscar cualquier cosa)",
+        "3. Ver Videos en YouTube",
+        "4. Diccionario Escolar (Español / Inglés)",
+        "5. Traductor Rápido (Español / Inglés)",
+        "6. Verificar conexión a Internet",
+        "7. Volver al Menú Principal"
     };
-    static const char * const descs[6] = {
-        "Investiga trabajos científicos, lee resúmenes y guarda citas APA",
+    static const char * const descs[N_OPS] = {
+        "Investiga trabajos científicos, lee sus PDF y guarda citas APA",
+        "Busca en Internet y lee las páginas como texto, sin imágenes",
         "Busca y reproduce videos educativos de YouTube",
         "Consulta definiciones claras de palabras en español o inglés",
         "Traduce palabras y frases entre español e inglés al instante",
@@ -1313,11 +1318,11 @@ static void ui_menu_internet(void) {
         kvga_barra_titulo("ARGOS - INTERNET EDUCATIVO");
         kvga_limpiar_area(1, 23, kcol_fondo());
 
-        const int x0 = 7, y0 = 3, ancho = 66, alto = 16;
+        const int x0 = 7, y0 = 2, ancho = 66, alto = 18;
         kvga_dibujar_caja(x0, y0, ancho, alto, kcol_caja(), kcol_borde());
         kvga_texto_en(x0 + 18, y0 + 1, kcol_caja_tit(), "SERVICIOS DE INTERNET DE ARGOS");
 
-        for (int i = 0; i < 6; i++) {
+        for (int i = 0; i < N_OPS; i++) {
             int y = y0 + 3 + i * 2;
             uint8_t col = (i == sel) ? kcol_sel() : kcol_caja();
             char bg[63];
@@ -1338,22 +1343,23 @@ static void ui_menu_internet(void) {
             barra_inferior(aviso, 1);
             aviso[0] = '\0';
         } else {
-            barra_inferior("Flechas Arr/Abj o teclas 1-6: Elegir | Enter: Abrir | ESC: Volver", 0);
+            barra_inferior("Flechas Arr/Abj o teclas 1-7: Elegir | Enter: Abrir | ESC: Volver", 0);
         }
         kset_cursor(x0 + 4, y0 + 3 + sel * 2);
 
         int k = teclado_getkey();
         if (k == KEY_ESC) break;
-        else if (k == KEY_UP) sel = (sel + 5) % 6;
-        else if (k == KEY_DOWN) sel = (sel + 1) % 6;
-        else if (k >= '1' && k <= '6') { sel = k - '1'; k = KEY_ENTER; }
+        else if (k == KEY_UP) sel = (sel + N_OPS - 1) % N_OPS;
+        else if (k == KEY_DOWN) sel = (sel + 1) % N_OPS;
+        else if (k >= '1' && k < '1' + N_OPS) { sel = k - '1'; k = KEY_ENTER; }
 
         if (k == KEY_ENTER) {
             if (sel == 0) scholar_abrir_desde_menu();
-            else if (sel == 1) youtube_abrir_desde_menu();
-            else if (sel == 2) ui_diccionario_escolar();
-            else if (sel == 3) ui_traductor_escolar();
-            else if (sel == 4) {
+            else if (sel == 1) navegador_abrir_desde_menu();
+            else if (sel == 2) youtube_abrir_desde_menu();
+            else if (sel == 3) ui_diccionario_escolar();
+            else if (sel == 4) ui_traductor_escolar();
+            else if (sel == 5) {
                 ui_diagnostico_red();   /* diagnóstico paso a paso */
             } else {
                 break;
@@ -1361,6 +1367,7 @@ static void ui_menu_internet(void) {
         }
     }
 }
+#undef N_OPS
 
 /* ==================== MENU PRINCIPAL INTERACTIVO ==================== */
 int ui_menu_principal(void) {

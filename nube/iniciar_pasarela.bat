@@ -30,7 +30,7 @@ if not defined PY (
 
 REM 2) Instalar las librerias para YouTube (solo la primera vez tarda)
 echo Revisando librerias (Pillow, yt-dlp, deno y ffmpeg)...
-%PY% -m pip install --user --quiet --disable-pip-version-check --upgrade pillow "yt-dlp[default]" deno imageio-ffmpeg
+%PY% -m pip install --user --quiet --disable-pip-version-check --upgrade pillow "yt-dlp[default]" deno imageio-ffmpeg pypdf
 
 REM 3) Agregar al PATH la carpeta donde pip deja yt-dlp.exe (si no, la pasarela no lo ve)
 for /f "usebackq delims=" %%i in (`%PY% -c "import sysconfig;print(sysconfig.get_path('scripts','nt_user'))"`) do set "PATH=%%i;%PATH%"
@@ -41,7 +41,7 @@ REM    Si usas VirtualBox 7, la VM debe tener activado "localhost reachable":
 REM    VBoxManage modifyvm "NOMBRE_DE_TU_VM" --nat-localhostreachable1 on
 echo.
 echo  Pasarela de ARGOS encendida. Deja esta ventana abierta.
-echo  En ARGOS ve a Internet -^> 5. Verificar conexion.
+echo  En ARGOS ve a Internet -^> 6. Verificar conexion.
 echo.
 set PORT=47810
 set ARGOS_HOST=127.0.0.1

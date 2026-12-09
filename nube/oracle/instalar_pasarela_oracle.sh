@@ -37,7 +37,7 @@ apt-get install -y python3 python3-venv ffmpeg curl iptables-persistent
 # Entorno de Python propio con Pillow, yt-dlp (+ su parte de JavaScript) y deno,
 # el motor de JavaScript que YouTube exige a yt-dlp. Se actualiza cada día.
 python3 -m venv /opt/argos
-/opt/argos/bin/pip install --upgrade pip pillow "yt-dlp[default]" deno
+/opt/argos/bin/pip install --upgrade pip pillow "yt-dlp[default]" deno pypdf
 echo '0 4 * * * root /opt/argos/bin/pip install -q --upgrade "yt-dlp[default]" deno' > /etc/cron.d/argos-ytdlp
 
 # --- 3) Abrir el puerto 80 en el firewall de Ubuntu ----------------------

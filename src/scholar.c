@@ -11,6 +11,7 @@
 #include "teclado.h"
 #include "audit.h"
 #include "reloj.h"
+#include "navegador.h"
 
 #define COLS 80
 #define MAX_SCHOLAR_RES 6
@@ -24,6 +25,8 @@ typedef struct {
     char url[144];
     char snippet[224];
     char apa[264];
+    char rid[12];      /* ID corto en la pasarela para leer el artículo (Modulo 10) */
+    char haspdf;       /* 1 si la pasarela conoce un PDF libre del artículo */
 } scholar_item_t;
 
 extern void kprint(const char *s);
@@ -413,6 +416,8 @@ static void limpiar_item(scholar_item_t *it) {
     it->url[0] = '\0';
     it->snippet[0] = '\0';
     it->apa[0] = '\0';
+    it->rid[0] = '\0';
+    it->haspdf = 0;
 }
 
 static int hdr_es_chunked(const char *hdr, int hdr_len) {
@@ -517,6 +522,10 @@ static int parsear_respuesta(char *raw, int total_len) {
                 copiar_utf8_a_vga(tmp_resultados[cur].snippet, sizeof(tmp_resultados[cur].snippet), ln + 9, llen - 9);
             else if (llen > 5 && s_empieza(ln, "APA: "))
                 copiar_utf8_a_vga(tmp_resultados[cur].apa, sizeof(tmp_resultados[cur].apa), ln + 5, llen - 5);
+            else if (llen > 5 && s_empieza(ln, "RID: "))
+                copiar_utf8_a_vga(tmp_resultados[cur].rid, sizeof(tmp_resultados[cur].rid), ln + 5, llen - 5);
+            else if (llen > 8 && s_empieza(ln, "HASPDF: "))
+                tmp_resultados[cur].haspdf = (ln[8] == '1');
         }
 
         i = j + 1;
@@ -828,6 +837,8 @@ static void scholar_visor(void) {
         dibujar_envuelto(10, 15, 69, 3, 0x07, it->snippet);
 
         kvga_texto_en(1, 18, 0x0B, "Enlace : ");
+        if (it->rid[0])
+            kvga_texto_en(62, 13, it->haspdf ? 0x0A : 0x08, it->haspdf ? "[PDF disponible]" : "[P: buscar PDF]");
         dibujar_envuelto(10, 18, 69, 2, 0x0B, it->url);
 
         kvga_texto_en(1, 20, 0x0E, "APA    : ");
@@ -842,7 +853,7 @@ static void scholar_visor(void) {
             kvga_texto_en(1, 24, 0x1E, aviso);
             aviso[0] = '\0';
         } else {
-            kvga_texto_en(1, 24, 0x1F, "Arr/Abj: Elegir | Izq/Der: Págs | G: Guardar | C: APA | N: Nueva | ESC");
+            kvga_texto_en(1, 24, 0x1F, "Arr/Abj | Izq/Der: Págs | P: Leer PDF | G: Guardar | C: APA | N: Nueva | ESC");
         }
         kset_cursor(0, 3 + sel);
 
@@ -907,6 +918,13 @@ static void scholar_visor(void) {
                 } else {
                     s_scpy(aviso, err ? err : "Error al guardar cita", sizeof(aviso));
                 }
+            }
+        } else if (k == 'p' || k == 'P') {
+            /* Modulo 10: descargar el PDF del artículo y leerlo en la consola */
+            if (!it->rid[0]) {
+                s_scpy(aviso, "Este resultado no tiene enlace al artículo.", sizeof(aviso));
+            } else {
+                navegador_leer_id(it->rid, 1);
             }
         } else if (k == 'n' || k == 'N') {
             char nueva_q[96];

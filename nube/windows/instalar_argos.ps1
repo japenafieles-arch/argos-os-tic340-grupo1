@@ -73,9 +73,9 @@ Bien "Python: $Python"
 # --------------------------------------------------------------------------
 Paso "2/5 Instalando librerías de la pasarela..."
 Aviso "Descargando librerías (la primera vez son unos 100 MB, ten paciencia)..."
-& $Python -m pip install --user --quiet --disable-pip-version-check --upgrade pillow "yt-dlp[default]" deno imageio-ffmpeg
+& $Python -m pip install --user --quiet --disable-pip-version-check --upgrade pillow "yt-dlp[default]" deno imageio-ffmpeg pypdf
 if ($LASTEXITCODE -ne 0) { Aviso "pip tuvo un problema; YouTube podría verse como GIF. Vuelve a ejecutar el instalador." }
-else { Bien "Pillow, yt-dlp, deno y ffmpeg listos (YouTube fluido)" }
+else { Bien "Pillow, yt-dlp, deno, ffmpeg y pypdf listos (YouTube y lector de PDF)" }
 
 # --------------------------------------------------------------------------
 # 3) Pasarela: copiarla y hacer que arranque sola y oculta con Windows
@@ -202,6 +202,6 @@ if ($existe) {
 # --------------------------------------------------------------------------
 Paso "5/5 Abriendo ArgosOS..."
 & $VBox startvm $NombreVM | Out-Null
-Bien "¡Listo! En ArgosOS entra a Internet -> 5 para comprobar la conexión."
+Bien "¡Listo! En ArgosOS entra a Internet -> 6 (Verificar conexión) para comprobar la conexión."
 Write-Host ""
 Write-Host "La próxima vez solo abre la máquina '$NombreVM' en VirtualBox." -ForegroundColor White
