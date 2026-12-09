@@ -93,11 +93,14 @@ $Gateway = Join-Path $Destino 'argos_scholar_gateway.py'
 # Script VBS que lanza Python sin ventana (WindowStyle 0 = oculta).
 # ARGOS_HOST=127.0.0.1: solo escucha en este PC, así Windows no pide permiso
 # en el firewall; VirtualBox en NAT llega a ella por 10.0.2.2.
+# Carpeta donde pip deja yt-dlp.exe (Scripts del usuario) para que la pasarela lo encuentre
+$Scripts = & $Python -c "import sysconfig;print(sysconfig.get_path('scripts','nt_user'))"
 $vbs = @"
 ' ARGOS OS - enciende la pasarela de Internet sin mostrar ventanas
 Set sh = CreateObject("WScript.Shell")
 sh.Environment("Process")("ARGOS_HOST") = "127.0.0.1"
 sh.Environment("Process")("PORT") = "8080"
+sh.Environment("Process")("PATH") = "$Scripts;" & sh.Environment("Process")("PATH")
 sh.CurrentDirectory = "$Destino"
 sh.Run """$Python"" -u ""$Gateway""", 0, False
 "@
@@ -148,6 +151,13 @@ if (-not $VBox) {
 $IsoOrigen = Join-Path $Origen 'argos_os.iso'
 $Iso = Join-Path $Destino 'argos_os.iso'
 
+# VirtualBox 7 trae apagado por defecto que la VM llegue a los programas del PC
+# (127.0.0.1) usando la dirección 10.0.2.2. La pasarela está justo ahí, así que
+# hay que encenderlo. En VirtualBox 6 esta opción no existe (ya venía permitido).
+function Permitir-Localhost($vm) {
+    try { & $VBox modifyvm $vm --nat-localhostreachable1 on 2>$null | Out-Null } catch {}
+}
+
 # ¿Existe ya una VM con ese nombre creada por este instalador?
 $vms = & $VBox list vms
 $existe = [bool]($vms | Where-Object { $_ -like "`"$NombreVM`" *" })
@@ -167,6 +177,7 @@ if ($existe) {
     } else {
         Copy-Item $IsoOrigen $Iso -Force
         & $VBox storageattach $NombreVM --storagectl 'IDE' --port 1 --device 0 --type dvddrive --medium $Iso | Out-Null
+        Permitir-Localhost $NombreVM
         Bien "Máquina '$NombreVM' actualizada con la ISO nueva"
     }
 } else {
@@ -182,6 +193,7 @@ if ($existe) {
     & $VBox storageattach $NombreVM --storagectl 'IDE' --port 0 --device 0 --type hdd --medium $Disco
     # La ISO en el canal secundario
     & $VBox storageattach $NombreVM --storagectl 'IDE' --port 1 --device 0 --type dvddrive --medium $Iso
+    Permitir-Localhost $NombreVM
     Bien "Máquina '$NombreVM' creada (red NAT + Intel PRO/1000, disco de 64 MB)"
 }
 

@@ -19,3 +19,11 @@ Para quitar el arranque automático de la pasarela: Win+R, escribe
 shell:startup y borra "ArgosOS Pasarela.vbs".
 Alternativa manual: si no quieres instalar nada, doble clic en
 iniciar_pasarela.bat y deja esa ventana abierta mientras usas ArgosOS.
+
+Si la pasarela está abierta pero ArgosOS dice que no responde
+-------------------------------------------------------------
+VirtualBox 7 bloquea por defecto que la máquina virtual llegue a tu PC por
+10.0.2.2. El instalador ya lo activa en la máquina "ArgosOS". Para otra
+máquina tuya: apágala y en PowerShell escribe (cambia el nombre):
+
+  & "C:\Program Files\Oracle\VirtualBox\VBoxManage.exe" modifyvm "NOMBRE" --nat-localhostreachable1 on

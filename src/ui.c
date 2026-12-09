@@ -1251,7 +1251,7 @@ static void ui_diagnostico_red(void) {
         } else if (ok_gw != 1 && !scholar_gateway_en_nube()) {
             c1 = "La pasarela de tu PC está apagada. En Windows ejecuta"; 
             c2 = "Instalar_ArgosOS.bat (carpeta ArgosOS_Windows), una vez.";
-            c3 = "Luego pulsa R para probar de nuevo.";
+            c3 = "Si ya está abierta: activa localhost en VirtualBox (LEEME).";
         } else if (ok_gw != 1) {
             c1 = "La pasarela en la nube no responde.";
             c2 = ok_dns == 1 ? "Revisa que el servidor de la nube esté encendido."

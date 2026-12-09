@@ -35,11 +35,18 @@ echo Revisando librerias (Pillow y yt-dlp)...
 REM 3) Avisar si falta ffmpeg (sin el, YouTube usa capturas en lugar de video)
 where ffmpeg >nul 2>nul || echo Aviso: falta ffmpeg. Para video fluido instala con: winget install ffmpeg
 
-REM 4) Encender la pasarela en el puerto 8080
+REM 3b) Agregar al PATH la carpeta donde pip deja yt-dlp.exe (si no, la pasarela no lo ve)
+for /f "usebackq delims=" %%i in (`%PY% -c "import sysconfig;print(sysconfig.get_path('scripts','nt_user'))"`) do set "PATH=%%i;%PATH%"
+
+REM 4) Encender la pasarela en el puerto 8080, solo para este PC (127.0.0.1):
+REM    VirtualBox en NAT llega por 10.0.2.2 y Windows no muestra aviso de firewall.
+REM    Si usas VirtualBox 7, la VM debe tener activado "localhost reachable":
+REM    VBoxManage modifyvm "NOMBRE_DE_TU_VM" --nat-localhostreachable1 on
 echo.
 echo  Pasarela de ARGOS encendida. Deja esta ventana abierta.
 echo  En ARGOS ve a Internet -^> 5. Verificar conexion.
 echo.
 set PORT=8080
+set ARGOS_HOST=127.0.0.1
 %PY% argos_scholar_gateway.py
 pause
