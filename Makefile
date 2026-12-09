@@ -100,6 +100,7 @@ windows: $(ISO)
 	cp $(ISO) /mnt/c/Users/Public/argos_os.iso
 	mkdir -p /mnt/c/Users/Public/argos_nube
 	cp nube/argos_scholar_gateway.py nube/iniciar_pasarela.bat nube/Dockerfile nube/fly.toml /mnt/c/Users/Public/argos_nube/
+	cp nube/oracle/instalar_pasarela_oracle.sh nube/oracle/GUIA_ORACLE.md /mnt/c/Users/Public/argos_nube/
 	@echo "Copiado a Windows: C:\\Users\\Public\\argos_os.iso"
 	@echo "Pasarela: abre C:\\Users\\Public\\argos_nube\\iniciar_pasarela.bat"
 

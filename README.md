@@ -77,8 +77,10 @@ Sin la pasarela encendida, *Verificar conexión* muestra "Sin respuesta".
 3. La VM debe tener la red en **NAT** con adaptador **Intel PRO/1000**: así ARGOS
    ve al PC como `10.0.2.2` y usa el puerto 8080.
 
-**Opción B – pasarela en la nube (Fly.io):** `fly deploy` desde `nube/` y luego,
-dentro de ARGOS, `scholar gw mi-app.fly.dev` o Internet → 5 → tecla C.
+**Opción B – pasarela en la nube (Oracle Cloud, recomendada):** seguir
+`nube/oracle/GUIA_ORACLE.md` y compilar con `make SCHOLAR_HOST=IP_DEL_SERVIDOR`.
+La ISO queda lista para usar sin nada más; si la nube no responde, prueba sola
+la pasarela del PC. (También sirve Fly.io con `fly deploy` desde `nube/`.)
 
 Internet → *5. Verificar conexión* revisa paso a paso tarjeta, IP (DHCP), DNS y
 pasarela, y dice qué hacer. La pasarela elegida se guarda en `pasarela.cfg`

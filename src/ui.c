@@ -1254,7 +1254,7 @@ static void ui_diagnostico_red(void) {
             c3 = "y déjala abierta. Luego pulsa R para probar de nuevo.";
         } else if (ok_gw != 1) {
             c1 = "La pasarela en la nube no responde.";
-            c2 = ok_dns == 1 ? "Revisa en tu PC con: fly status  (o fly deploy)."
+            c2 = ok_dns == 1 ? "Revisa que el servidor de la nube esté encendido."
                              : "El DNS falla: revisa el Internet de tu PC.";
             c3 = "Con la tecla C puedes volver a la pasarela local (auto).";
         } else {

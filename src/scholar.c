@@ -137,8 +137,21 @@ static int s_tiene_letra(const char *s) {
     return 0;
 }
 
+/* 1 si el host es una dirección de red local (10.x, 192.168.x, 172.16-31.x, 127.x):
+ * entonces la pasarela está en tu PC o en tu red; si no, está en Internet (nube). */
+static int s_es_local(const char *h) {
+    if (s_tiene_letra(h)) return 0;
+    if (s_empieza(h, "10.") || s_empieza(h, "192.168.") || s_empieza(h, "127.")) return 1;
+    if (s_empieza(h, "172.")) {
+        int v = 0;
+        for (const char *q = h + 4; *q >= '0' && *q <= '9'; q++) v = v * 10 + (*q - '0');
+        return v >= 16 && v <= 31;
+    }
+    return 0;
+}
+
 /* Separa "host[:puerto]" en sus partes. Devuelve 0 si es válido.
- * Sin puerto: 80 para dominios (nube) y 8080 para IPs (pasarela local). */
+ * Sin puerto: 8080 para direcciones locales (pasarela en tu PC) y 80 para la nube. */
 static int parsear_host_puerto(const char *txt, char *host, int max_host, uint16_t *port) {
     while (*txt == ' ') txt++;
     int hi = 0;
@@ -146,7 +159,7 @@ static int parsear_host_puerto(const char *txt, char *host, int max_host, uint16
         host[hi++] = *txt++;
     host[hi] = '\0';
     if (!host[0]) return -1;
-    *port = s_tiene_letra(host) ? 80 : 8080;
+    *port = s_es_local(host) ? 8080 : 80;
     if (*txt == ':') {
         txt++;
         uint32_t v = 0;
@@ -176,7 +189,7 @@ void scholar_init(void) {
         if (parsear_host_puerto(cfg, h, sizeof(h), &pt) == 0) {
             s_scpy(gw_host, h, sizeof(gw_host));
             gw_port = pt;
-            gw_en_nube = s_tiene_letra(h);
+            gw_en_nube = !s_es_local(h);
             actualizar_gw_label();
             return;
         }
@@ -207,7 +220,7 @@ int scholar_configurar_pasarela(const char *texto, const char **err_out) {
         if (r == -2) { if (err_out) *err_out = "Puerto inválido (debe ser 1..65535)."; return -1; }
         s_scpy(gw_host, h, sizeof(gw_host));
         gw_port = pt;
-        gw_en_nube = s_tiene_letra(h);
+        gw_en_nube = !s_es_local(h);
     }
     actualizar_gw_label();
 
@@ -223,6 +236,24 @@ int scholar_configurar_pasarela(const char *texto, const char **err_out) {
         fs_save_silencioso(&e);
     }
     return 0;
+}
+
+/* Respaldo: si la pasarela de la nube no responde, probar la del PC
+ * (modo auto, 10.0.2.2:8080). Si responde, se usa durante esta sesión
+ * sin tocar pasarela.cfg. Devuelve 0 si se cambió al respaldo. */
+int scholar_respaldo_local(void) {
+    if (!gw_en_nube || !net_tiene_ip()) return -1;
+    char h[16];
+    uint32_t gw = net_mi_gw();
+    if (gw != 0) ip_a_str(gw, h); else s_scpy(h, "10.0.2.2", sizeof(h));
+    int code = 0;
+    int n = net_http_get(h, 8080, "/health", rx_buf, 1024, &code);
+    if (n > 0 && code == 200) {
+        usar_modo_auto();
+        actualizar_gw_label();
+        return 0;
+    }
+    return -1;
 }
 
 const char *scholar_gateway_str(void) {
@@ -507,12 +538,16 @@ static int ejecutar_busqueda(const char *query, int page, const char **err_out) 
 
     int code = 0;
     int n = net_http_get_ex(gw_host, gw_port, ruta, rx_buf, SCHOLAR_RX_SZ, &code, 1);
+    if (n < 0 && n != -5 && scholar_respaldo_local() == 0) {
+        /* La nube no respondió pero la pasarela del PC sí: reintentar allí */
+        n = net_http_get_ex(gw_host, gw_port, ruta, rx_buf, SCHOLAR_RX_SZ, &code, 1);
+    }
     if (n == -5) {
         if (err_out) *err_out = "Búsqueda cancelada.";
         return -5;
     }
     if (n < 0) {
-        if (err_out) *err_out = gw_en_nube ? "No se pudo conectar al servidor académico. Revisa tu Internet." : "La pasarela no está encendida en tu PC. Abre iniciar_pasarela.bat en Windows.";
+        if (err_out) *err_out = gw_en_nube ? "No responde la pasarela en la nube. Revisa tu Internet o el servidor." : "La pasarela no está encendida en tu PC. Abre iniciar_pasarela.bat en Windows.";
         return -2;
     }
     if (code != 200) {
@@ -886,7 +921,7 @@ static void cmd_scholar_status(void) {
         kset_color(0x0C); kprint("  Estado   : SIN RESPUESTA\n");
         kset_color(0x07);
         if (gw_en_nube) {
-            kprint("  La pasarela en la nube no responde. Revisa con: fly status\n");
+            kprint("  La pasarela en la nube no responde. Revisa que el servidor esté encendido.\n");
         } else {
             kprint("  La pasarela no está encendida en tu PC. En Windows abre:\n");
             kprint("    C:\\Users\\Public\\argos_nube\\iniciar_pasarela.bat\n");
@@ -902,7 +937,7 @@ static void cmd_scholar_gw(const char *arg) {
         kprint("Pasarela actual: "); kprint(gw_label);
         kprint(gw_en_nube ? "  (en la nube)\n" : "  (local, en tu PC)\n");
         kprint("Uso: scholar gw <ip[:puerto]> | <dominio[:puerto]> | auto\n");
-        kprint("  ej: scholar gw 10.0.2.2:8080     scholar gw mi-app.fly.dev\n");
+        kprint("  ej: scholar gw 10.0.2.2:8080     scholar gw 129.146.10.20\n");
         return;
     }
     const char *err = 0;
@@ -970,7 +1005,8 @@ int scholar_probar_salud(void) {
     if (!net_tiene_ip()) return -1;
     int code = 0;
     int n = net_http_get(gw_host, gw_port, "/health", rx_buf, 1024, &code);
-    return (n > 0 && code == 200) ? 0 : -2;
+    if (n > 0 && code == 200) return 0;
+    return (scholar_respaldo_local() == 0) ? 0 : -2;
 }
 
 void scholar_abrir_desde_menu(void) {

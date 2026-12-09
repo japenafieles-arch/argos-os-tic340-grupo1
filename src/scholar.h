@@ -11,6 +11,7 @@ int         scholar_gateway_en_nube(void);
 void scholar_abrir_desde_menu(void);
 int  scholar_probar_salud(void);
 /* Cambia y guarda la pasarela ("auto", "ip:puerto" o "dominio[:puerto]") */
+int  scholar_respaldo_local(void);
 int  scholar_configurar_pasarela(const char *texto, const char **err_out);
 
 #endif

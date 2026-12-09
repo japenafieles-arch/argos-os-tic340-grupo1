@@ -553,15 +553,19 @@ static int yt_ejecutar_busqueda(const char *query, int page, const char **err_ou
 
     int code = 0;
     int n = net_http_get_ex(scholar_gateway_host(), scholar_gateway_port(), ruta, yt_rx_buf, YT_RX_SZ, &code, 1);
+    if (n < 0 && n != -5 && scholar_respaldo_local() == 0) {
+        /* Respaldo: la nube no respondió, probar con la pasarela del PC */
+        n = net_http_get_ex(scholar_gateway_host(), scholar_gateway_port(), ruta, yt_rx_buf, YT_RX_SZ, &code, 1);
+    }
     if (n == -5) { if (err_out) *err_out = "Búsqueda cancelada por el usuario."; return -5; }
     if (n < 0) {
         if (err_out) *err_out = scholar_gateway_en_nube()
-            ? "No responde la pasarela en la nube (verifica Internet o actualiza Fly.io)."
+            ? "No responde la pasarela en la nube (verifica Internet o el servidor)."
             : "La pasarela no está encendida en tu PC. Abre iniciar_pasarela.bat.";
         return -2;
     }
     if (code == 404) {
-        if (err_out) *err_out = "Tu pasarela no tiene YouTube v4.2. Actualízala con 'fly deploy'.";
+        if (err_out) *err_out = "Tu pasarela es antigua y no tiene YouTube. Actualízala.";
         return -3;
     }
     if (code != 200) {
@@ -676,7 +680,7 @@ static int yt_descargar_lote(const char *vid, int start, int count, const char *
     int n = net_http_get_ex(scholar_gateway_host(), scholar_gateway_port(), ruta, yt_rx_buf, YT_RX_SZ, &code, 1);
     if (n == -5) { if (err_out) *err_out = "Reproducción cancelada."; return -5; }
     if (n < 0) { if (err_out) *err_out = "Se perdió conexión con la pasarela de video."; return -2; }
-    if (code == 404) { if (err_out) *err_out = "Actualiza tu pasarela de Fly.io a v4.2 (falta /yt/batch)."; return -3; }
+    if (code == 404) { if (err_out) *err_out = "Actualiza tu pasarela a v4.2 o superior (falta /yt/batch)."; return -3; }
     if (code != 200) { if (err_out) *err_out = "La pasarela devolvió error al decodificar el video."; return -3; }
 
     int cnt = yt_parsear_batch(yt_rx_buf, n);
@@ -1126,7 +1130,7 @@ void youtube_abrir_desde_menu(void) {
         kvga_dibujar_caja(8, 8, 64, 9, kcol_caja(), 0x1C);
         kvga_texto_en(11, 10, kcol_caja_tit(), "No se pudo completar la búsqueda:");
         y_texto_trunc(11, 12, 58, kcol_caja(), err ? err : "Sin resultados.");
-        kvga_texto_en(11, 14, kcol_caja_ten(), "Recuerda desplegar la pasarela v4.2 en Fly.io o en tu PC.");
+        kvga_texto_en(11, 14, kcol_caja_ten(), "Revisa que la pasarela esté encendida (nube o tu PC).");
         kvga_texto_en(11, 15, kcol_borde(), "Pulsa cualquier tecla para volver...");
         teclado_getkey();
     }
