@@ -469,6 +469,7 @@ def formatear_respuesta(fuente, resultados, page=1, has_more=False, total_est=0)
         lineas.append(f"APA: {limpiar_texto(r['apa'], 260)}")
         # ID corto para leer el artículo en la consola: el PDF si se conoce, si no su página
         destino = r.get("pdf") or r.get("link_full") or r.get("url") or ""
+        nav_recordar_articulo(destino, r.get("title"), r.get("link_full"), r.get("pdf"))
         if destino.startswith("http") and "scholar.google." not in destino:
             lineas.append(f"RID: {nav_id(destino)}")
             lineas.append(f"HASPDF: {1 if r.get('pdf') else 0}")
@@ -1819,11 +1820,17 @@ class _HtmlATexto(HTMLParser):
               "article", "blockquote", "pre", "table", "ul", "ol", "dd", "dt", "figcaption", "main"}
     PARRAFO = {"p", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "pre", "table", "ul", "ol"}
 
+    # Clases que solo meten ruido en modo texto (notas al pie [1], "editar", cajas de navegación)
+    CLASES_SALTAR = {"reference", "mw-editsection", "navbox", "noprint", "mw-empty-elt", "metadata"}
+
     def __init__(self, base_url):
         super().__init__(convert_charrefs=True)
         self.base = base_url
         self.partes = []
         self.saltar = 0
+        self.saltar_cls = None     # [etiqueta, profundidad] del elemento saltado por su clase
+        self.meta_doi = ""         # DOI del artículo (etiqueta <meta name="citation_doi">)
+        self.meta_titulo = ""      # título del artículo (<meta name="citation_title">)
         self.titulo = ""
         self.en_title = False
         self.en_h = 0
@@ -1833,10 +1840,25 @@ class _HtmlATexto(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         a = dict(attrs)
-        if tag == "meta" and (a.get("name") or "").lower() == "citation_pdf_url" and a.get("content"):
-            self.pdf_meta = urllib.parse.urljoin(self.base, a["content"])
+        if tag == "meta" and a.get("content"):
+            nombre = (a.get("name") or "").lower()
+            if nombre == "citation_pdf_url":
+                self.pdf_meta = urllib.parse.urljoin(self.base, a["content"])
+            elif nombre in ("citation_doi", "dc.identifier", "prism.doi") and "10." in a["content"]:
+                self.meta_doi = self.meta_doi or a["content"]
+            elif nombre == "citation_title":
+                self.meta_titulo = self.meta_titulo or a["content"]
         if tag == "title":
             self.en_title = True
+        # Elemento saltado por su clase: contar etiquetas iguales anidadas para saber cuándo termina
+        if self.saltar_cls:
+            if tag == self.saltar_cls[0]:
+                self.saltar_cls[1] += 1
+            return
+        clases = set((a.get("class") or "").split())
+        if clases & self.CLASES_SALTAR and tag not in ("br", "img", "meta", "link", "hr", "input"):
+            self.saltar_cls = [tag, 1]
+            return
         if tag in self.SALTAR:
             self.saltar += 1
             return
@@ -1856,6 +1878,12 @@ class _HtmlATexto(HTMLParser):
     def handle_endtag(self, tag):
         if tag == "title":
             self.en_title = False
+        if self.saltar_cls:
+            if tag == self.saltar_cls[0]:
+                self.saltar_cls[1] -= 1
+                if self.saltar_cls[1] <= 0:
+                    self.saltar_cls = None
+            return
         if tag in self.SALTAR:
             self.saltar = max(0, self.saltar - 1)
             return
@@ -1876,7 +1904,7 @@ class _HtmlATexto(HTMLParser):
     def handle_data(self, data):
         if self.en_title:
             self.titulo += data
-        if self.saltar:
+        if self.saltar or self.saltar_cls:
             return
         self.partes.append(data.upper() if self.en_h else data)
 
@@ -1903,12 +1931,109 @@ def _envolver(texto):
     return lineas or ["(La página no tiene texto para mostrar)"]
 
 
-def _descargar(url):
-    req = urllib.request.Request(url, headers=dict(BROWSER_HEADERS, Accept="text/html,application/pdf,*/*;q=0.8"))
-    with urllib.request.urlopen(req, timeout=15, context=SSL_CTX) as r:
-        tipo = (r.headers.get("Content-Type") or "").lower()
-        datos = r.read(NAV_MAX_BYTES + 1)
-        return r.geturl(), tipo, datos
+# ---------- Descarga y detección de captchas ----------
+#
+# Muchas páginas (editoriales de revistas, a veces Wikipedia) ponen una
+# "verificación de humano" (captcha) cuando les llega una petición que no viene
+# de un navegador gráfico. Un captcha está hecho justamente para que solo una
+# persona lo resuelva, así que ARGOS NO intenta pasarlo. Lo que hace es:
+#   1) reconocer que la respuesta es un captcha (y no la página real),
+#   2) buscar la misma información por un camino oficial que no lo pide:
+#        - Wikipedia     -> su API pública (api.php)
+#        - PDF científico -> índices de acceso abierto (OpenAlex, Semantic
+#                            Scholar, arXiv), que dan enlaces directos libres
+#        - otras páginas -> la copia guardada en Internet Archive
+#   3) si no hay ningún camino, mostrar un mensaje claro en vez de un error.
+
+# User-Agent sincero para las API públicas (Wikipedia pide identificarse así)
+API_UA = "ArgosOS/1.0 (sistema operativo educativo; navegador de texto) Python-urllib"
+
+# Direcciones de las API (se pueden cambiar para hacer pruebas sin Internet)
+WIKI_API = "https://{dominio}/w/api.php"
+OPENALEX_API = "https://api.openalex.org"
+S2_API = "https://api.semanticscholar.org/graph/v1"
+WAYBACK_API = "https://archive.org/wayback/available"
+
+# Señales en el HTML de que la página es un captcha o una barrera anti-robots
+_MARCAS_CAPTCHA = (
+    "g-recaptcha", "recaptcha/api", "h-captcha", "hcaptcha.com", "cf-chl", "challenge-platform",
+    "cf-turnstile", "captcha-delivery", "px-captcha", "/sorry/index", "geo.captcha",
+    "just a moment...", "checking your browser", "verify you are human", "verifica que eres humano",
+    "unusual traffic", "trafico inusual", "tráfico inusual", "are you a robot", "not a robot",
+    "no soy un robot", "attention required", "access denied", "request unsuccessful",
+    "bot detection", "please enable cookies", "enable javascript and cookies",
+)
+
+
+class Bloqueado(Exception):
+    """La página respondió con un captcha o bloqueó la petición."""
+
+    def __init__(self, url, estado):
+        super().__init__(f"captcha o bloqueo (HTTP {estado})")
+        self.url = url
+        self.estado = estado
+
+
+def es_bloqueo(estado, tipo, datos):
+    """¿La respuesta es un captcha / bloqueo anti-robots en vez del contenido?"""
+    if estado == 429:                       # "demasiadas peticiones"
+        return True
+    if "html" not in tipo and "text" not in tipo and tipo:
+        return False                        # un PDF o una imagen no es un captcha
+    if datos[:5] == b"%PDF-":
+        return False
+    muestra = datos[:200000].decode("utf-8", "replace").lower()
+    tiene_marca = any(m in muestra for m in _MARCAS_CAPTCHA)
+    if estado in (401, 403, 503):
+        # Estos códigos con una marca de captcha son un bloqueo seguro.
+        # Un 403 "a secas" también lo tratamos como bloqueo (acceso negado al robot).
+        return tiene_marca or estado == 403
+    if not tiene_marca:
+        return False
+    # Página con código 200 que menciona captcha: solo cuenta si casi no tiene texto
+    # (así un artículo que HABLA de captchas no se confunde con uno).
+    visible = re.sub(r"<script.*?</script>|<style.*?</style>|<[^>]+>", " ", muestra, flags=re.S)
+    return len(re.sub(r"\s+", " ", visible)) < 2500
+
+
+def _descargar(url, cabeceras=None, timeout=15):
+    """Descarga una dirección. Devuelve (dirección_final, tipo, bytes, código_http).
+    A diferencia de urlopen, un error 403/429/503 no lanza excepción: se devuelve
+    el cuerpo para poder ver si es un captcha."""
+    cab = dict(BROWSER_HEADERS, Accept="text/html,application/xhtml+xml,application/pdf,*/*;q=0.8")
+    if cabeceras:
+        cab.update(cabeceras)
+    req = urllib.request.Request(url, headers=cab)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=SSL_CTX) as r:
+            tipo = (r.headers.get("Content-Type") or "").lower()
+            return r.geturl(), tipo, r.read(NAV_MAX_BYTES + 1), r.status
+    except urllib.error.HTTPError as e:
+        tipo = (e.headers.get("Content-Type") or "").lower() if e.headers else ""
+        try:
+            cuerpo = e.read(300000)
+        except Exception:
+            cuerpo = b""
+        return url, tipo, cuerpo, e.code
+
+
+def _abrir(url, cabeceras=None):
+    """Como _descargar, pero lanza Bloqueado si es un captcha y RuntimeError si es otro error."""
+    final, tipo, datos, estado = _descargar(url, cabeceras)
+    if es_bloqueo(estado, tipo, datos):
+        print(f"[ARGOS-WEB] Captcha/bloqueo en {url} (HTTP {estado})", flush=True)
+        raise Bloqueado(final, estado)
+    if estado >= 400:
+        raise RuntimeError(f"el sitio respondió con el error {estado}"
+                           + (" (no existe la página)" if estado == 404 else ""))
+    return final, tipo, datos
+
+
+def _api_json(url, timeout=10):
+    """Pide un JSON a una API pública con un User-Agent sincero."""
+    req = urllib.request.Request(url, headers={"User-Agent": API_UA, "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout, context=SSL_CTX) as r:
+        return json.loads(r.read().decode("utf-8", "replace"))
 
 
 def _decodificar_html(datos, tipo):
@@ -1965,8 +2090,307 @@ def _buscar_pdf_en_html(html_txt, base, parser):
     return ""
 
 
+# ---------- Datos de los artículos de Google Académico ----------
+# Cuando Académico muestra un artículo, guardamos su título y DOI. Si luego el PDF
+# pide captcha, con esos datos se busca una copia libre en otros índices.
+
+_nav_articulos = OrderedDict()   # dirección -> {"titulo":..., "doi":...}
+_RE_DOI = re.compile(r"\b(10\.\d{4,9}/[^\s\"'<>#?&]+)", re.I)
+
+
+def _extraer_doi(texto):
+    m = _RE_DOI.search(urllib.parse.unquote(texto or ""))
+    if not m:
+        return ""
+    doi = m.group(1).rstrip(".,;)")
+    return re.sub(r"(\.pdf|/pdf|/full|/abstract|/epdf)$", "", doi, flags=re.I)
+
+
+def nav_recordar_articulo(*args):
+    """nav_recordar_articulo(destino, titulo, enlace, pdf): asocia título y DOI a sus direcciones."""
+    destino, titulo, enlace, pdf = (list(args) + [None] * 4)[:4]
+    info = {"titulo": titulo or "", "doi": _extraer_doi(enlace) or _extraer_doi(pdf) or _extraer_doi(destino)}
+    with _nav_lock:
+        for u in (destino, enlace, pdf):
+            if u and u.startswith("http"):
+                _nav_articulos[u] = info
+                _nav_articulos.move_to_end(u)
+        while len(_nav_articulos) > 2000:
+            _nav_articulos.popitem(last=False)
+
+
+def _info_articulo(url):
+    with _nav_lock:
+        info = dict(_nav_articulos.get(url) or {})
+    info.setdefault("titulo", "")
+    info["doi"] = info.get("doi") or _extraer_doi(url)
+    return info
+
+
+# ---------- Wikipedia por su API (no pide captcha) ----------
+
+_RE_WIKI = re.compile(r"^https?://([a-z0-9-]+)\.(?:m\.)?(wikipedia|wiktionary|wikibooks|wikiquote|"
+                      r"wikisource|wikiversity|wikivoyage)\.org/wiki/([^?#]+)", re.I)
+
+
+def _wikipedia_doc(url):
+    """Si la dirección es un artículo de Wikipedia, lo trae por la API oficial
+    (action=parse). Devuelve el documento o None si no es Wikipedia o falla."""
+    m = _RE_WIKI.match(url)
+    if not m:
+        return None
+    dominio = f"{m.group(1).lower()}.{m.group(2).lower()}.org"
+    titulo = urllib.parse.unquote(m.group(3)).replace("_", " ")
+    api = WIKI_API.format(dominio=dominio) + "?" + urllib.parse.urlencode({
+        "action": "parse", "page": titulo, "prop": "text|displaytitle", "format": "json",
+        "formatversion": "2", "redirects": "1", "disableeditsection": "1", "disabletoc": "1"})
+    try:
+        data = _api_json(api, timeout=12)
+    except Exception as e:
+        print(f"[ARGOS-WEB] API de Wikipedia falló ({e}); se intenta la página normal", flush=True)
+        return None
+    if "parse" not in data:
+        # Artículo inexistente: la API lo dice claro
+        if (data.get("error") or {}).get("code") == "missingtitle":
+            return {"titulo": "Wikipedia: artículo no encontrado", "tipo": "WEB", "url": url, "links": [],
+                    "lineas": [f'Wikipedia no tiene un artículo llamado "{nav_texto(titulo)}".', "",
+                               "Prueba buscarlo con: web " + nav_texto(titulo)]}
+        return None
+    parse = data["parse"]
+    base = f"https://{dominio}/wiki/" + urllib.parse.quote(parse.get("title", titulo).replace(" ", "_"))
+    p = _HtmlATexto(base)
+    try:
+        p.feed(parse.get("text") or "")
+    except Exception:
+        pass
+    nombre = re.sub(r"<[^>]+>", "", parse.get("displaytitle") or parse.get("title") or titulo)
+    lineas = [nav_texto(nombre).upper(), ""] + _envolver(nav_texto("".join(p.partes)))
+    return {"titulo": nav_texto(nombre) + " - Wikipedia", "tipo": "WEB", "url": base,
+            "links": p.links, "lineas": lineas}
+
+
+# ---------- PDF libres en índices de acceso abierto ----------
+
+def _pdf_alternativos(url, info):
+    """Lista de direcciones de PDF libres del mismo artículo, buscadas por DOI o título
+    en arXiv, OpenAlex y Semantic Scholar. Son servicios públicos pensados para esto."""
+    cands = []
+    m = re.search(r"arxiv\.org/(?:abs|pdf)/([\w.\-/]+?)(?:v\d+)?(?:\.pdf)?$", url)
+    if m:
+        cands.append(f"https://arxiv.org/pdf/{m.group(1)}")
+    doi, titulo = info.get("doi", ""), (info.get("titulo") or "").strip()
+
+    # OpenAlex: reúne los repositorios libres (universidades, PubMed Central, Zenodo...)
+    try:
+        if doi:
+            obras = [_api_json(f"{OPENALEX_API}/works/doi:{urllib.parse.quote(doi)}")]
+        elif titulo:
+            obras = (_api_json(f"{OPENALEX_API}/works?" + urllib.parse.urlencode(
+                {"search": titulo, "per-page": "1"})).get("results") or [])
+        else:
+            obras = []
+        for w in obras[:1]:
+            for loc in [w.get("best_oa_location") or {}] + list(w.get("locations") or []):
+                if loc.get("pdf_url"):
+                    cands.append(loc["pdf_url"])
+            oa = (w.get("open_access") or {}).get("oa_url")
+            if oa:
+                cands.append(oa)
+            doi = doi or _extraer_doi((w.get("doi") or ""))
+    except Exception as e:
+        print(f"[ARGOS-WEB] OpenAlex no respondió: {e}", flush=True)
+
+    # Semantic Scholar: otro índice con enlaces a PDF libres y a arXiv
+    try:
+        campos = "openAccessPdf,externalIds"
+        if doi:
+            obras = [_api_json(f"{S2_API}/paper/DOI:{urllib.parse.quote(doi)}?fields={campos}")]
+        elif titulo:
+            obras = (_api_json(f"{S2_API}/paper/search/match?" + urllib.parse.urlencode(
+                {"query": titulo, "fields": campos})).get("data") or [])
+        else:
+            obras = []
+        for w in obras[:1]:
+            u = (w.get("openAccessPdf") or {}).get("url")
+            if u:
+                cands.append(u)
+            ax = (w.get("externalIds") or {}).get("ArXiv")
+            if ax:
+                cands.append(f"https://arxiv.org/pdf/{ax}")
+    except Exception as e:
+        print(f"[ARGOS-WEB] Semantic Scholar no respondió: {e}", flush=True)
+
+    # Quitar repetidos y la dirección original; arXiv primero (nunca pide captcha)
+    vistos, salida = {url}, []
+    for c in sorted(cands, key=lambda c: 0 if "arxiv.org" in c else 1):
+        if c and c.startswith("http") and c not in vistos:
+            vistos.add(c)
+            salida.append(c)
+    return salida[:6]
+
+
+# ---------- Copia guardada en Internet Archive ----------
+
+def _copia_archivada(url):
+    """Busca la copia más reciente de la página en Internet Archive (web.archive.org).
+    Devuelve (dirección_de_la_copia, fecha 'dd/mm/aaaa') o None."""
+    try:
+        data = _api_json(f"{WAYBACK_API}?" + urllib.parse.urlencode({"url": url}), timeout=10)
+    except Exception as e:
+        print(f"[ARGOS-WEB] Internet Archive no respondió: {e}", flush=True)
+        return None
+    snap = (data.get("archived_snapshots") or {}).get("closest") or {}
+    if not snap.get("available") or not snap.get("url"):
+        return None
+    ts = snap.get("timestamp") or ""
+    fecha = f"{ts[6:8]}/{ts[4:6]}/{ts[0:4]}" if len(ts) >= 8 else "fecha desconocida"
+    # "id_" pide la página original, sin la barra de Internet Archive ni enlaces reescritos
+    copia = re.sub(r"/web/(\d+)/", r"/web/\1id_/", snap["url"], count=1)
+    if copia.startswith("http://web.archive.org/"):
+        copia = "https://" + copia[len("http://"):]
+    return copia, fecha
+
+
+# ---------- Convertir lo descargado en documento ----------
+
+def _doc_de_datos(final, tipo, datos):
+    """Convierte bytes descargados en documento. Devuelve (doc, parser, html) —
+    parser y html son None si era un PDF."""
+    if len(datos) > NAV_MAX_BYTES:
+        return ({"titulo": "Archivo muy grande", "tipo": "WEB", "url": final, "links": [],
+                 "lineas": ["El archivo pasa de 25 MB y no se puede mostrar en la consola."]}, None, None)
+    if "pdf" in tipo or datos[:5] == b"%PDF-":
+        titulo, lineas = _pdf_a_lineas(datos)
+        return {"titulo": titulo, "tipo": "PDF", "url": final, "links": [], "lineas": lineas}, None, None
+    html_txt = _decodificar_html(datos, tipo)
+    p = _HtmlATexto(final)
+    try:
+        p.feed(html_txt)
+    except Exception:
+        pass
+    doc = {"titulo": nav_texto(p.titulo).strip() or _host(final), "tipo": "WEB", "url": final,
+           "links": p.links, "lineas": _envolver(nav_texto("".join(p.partes)))}
+    return doc, p, html_txt
+
+
+def _con_aviso(doc, *aviso):
+    """Pone unas líneas de aviso al principio del documento."""
+    lineas = []
+    for a in aviso:
+        lineas += textwrap.wrap(nav_texto(a), NAV_COLS) or [""]
+    doc["lineas"] = lineas + [""] + doc["lineas"]
+    return doc
+
+
+def _doc_bloqueado(url, quiere_pdf, busco_pdf):
+    """Mensaje claro cuando la página pide captcha y no hay otra forma de leerla."""
+    lineas = [
+        "Este sitio pide comprobar que eres una persona (un captcha) antes de",
+        "mostrar su contenido. Los captchas están hechos para resolverse a mano en un",
+        "navegador gráfico, así que ArgosOS no puede pasar esa verificación.",
+        "",
+        "Lo que ArgosOS ya intentó por ti:",
+        "* Buscar una copia guardada de la página en Internet Archive: no hay ninguna.",
+    ]
+    if busco_pdf:
+        lineas.append("* Buscar el artículo gratis en arXiv, OpenAlex y Semantic Scholar: no está.")
+    lineas += [
+        "",
+        "Qué puedes hacer:",
+        "* Pulsa B (o ESC) para volver y abre otro resultado.",
+    ]
+    if quiere_pdf:
+        lineas.append("* En Google Académico, prueba otro artículo con [PDF disponible].")
+    lineas += [
+        "* Para temas generales abre un resultado de Wikipedia (se lee sin captcha).",
+        "* Si necesitas justo esta página, ábrela en el navegador de tu PC:",
+        "  " + _url_corta(url, 76),
+    ]
+    return {"titulo": "Página protegida con captcha", "tipo": "WEB", "url": url, "links": [],
+            "lineas": lineas, "temporal": True}
+
+
+def _obtener_doc_real(url, quiere_pdf):
+    info = _info_articulo(url) if quiere_pdf else {}
+    bloqueado = False
+    pagina = None
+    error = None
+
+    # 1) Wikipedia: siempre por su API (evita su verificación anti-robots)
+    if not quiere_pdf:
+        doc = _wikipedia_doc(url)
+        if doc:
+            return doc
+
+    # 2) Descarga normal
+    try:
+        final, tipo, datos = _abrir(url)
+        doc, p, html_txt = _doc_de_datos(final, tipo, datos)
+        if not quiere_pdf or doc["tipo"] == "PDF":
+            return doc
+        # Se pidió el PDF y llegó la página del artículo: buscar su enlace al PDF
+        pagina = doc
+        info["doi"] = info.get("doi") or _extraer_doi(p.meta_doi)
+        info["titulo"] = info.get("titulo") or nav_texto(p.meta_titulo or p.titulo).strip()
+        pdf = _buscar_pdf_en_html(html_txt, final, p)
+        if pdf and pdf not in (url, final):
+            try:
+                f2, t2, d2 = _abrir(pdf)
+                doc2, _, _ = _doc_de_datos(f2, t2, d2)
+                if doc2["tipo"] == "PDF":
+                    return doc2
+            except Bloqueado:
+                bloqueado = True
+            except Exception as e:
+                print(f"[ARGOS-WEB] No se pudo bajar el PDF {pdf}: {e}", flush=True)
+    except Bloqueado:
+        bloqueado = True
+    except Exception as e:
+        if not quiere_pdf:
+            raise
+        error = e          # con PDF aún quedan los índices de acceso abierto
+
+    # 3) PDF: buscar el mismo artículo en índices de acceso abierto
+    if quiere_pdf:
+        for alt in _pdf_alternativos(url, info):
+            try:
+                f3, t3, d3 = _abrir(alt)
+                doc3, _, _ = _doc_de_datos(f3, t3, d3)
+                if doc3["tipo"] == "PDF":
+                    motivo = "pedía captcha" if bloqueado else "no estaba disponible"
+                    print(f"[ARGOS-WEB] PDF libre encontrado en {alt}", flush=True)
+                    return _con_aviso(doc3, f"(El PDF de la editorial {motivo}. Esta es una copia libre "
+                                            f"del mismo artículo, tomada de {_host(f3)}.)")
+            except Exception as e:
+                print(f"[ARGOS-WEB] Copia libre {alt} no sirvió: {e}", flush=True)
+        if pagina:
+            aviso = ("(El PDF de este artículo pide captcha y no se encontró una copia libre. "
+                     "Se muestra la página del artículo.)" if bloqueado else
+                     "(No se encontró un PDF libre de este artículo. Se muestra su página web.)")
+            return _con_aviso(pagina, aviso)
+
+    if not bloqueado:
+        raise error or RuntimeError("no se encontró el PDF del artículo")
+
+    # 4) Página con captcha: copia guardada en Internet Archive
+    copia = _copia_archivada(url)
+    if copia:
+        try:
+            f4, t4, d4 = _abrir(copia[0])
+            doc4, _, _ = _doc_de_datos(f4, t4, d4)
+            doc4["url"] = url
+            return _con_aviso(doc4, f"(Esta página pide captcha. Se muestra la copia guardada en "
+                                    f"Internet Archive el {copia[1]}; puede estar desactualizada.)")
+        except Exception as e:
+            print(f"[ARGOS-WEB] La copia de Internet Archive no sirvió: {e}", flush=True)
+
+    # 5) Nada funcionó: explicar en vez de dar error
+    return _doc_bloqueado(url, quiere_pdf, quiere_pdf)
+
+
 def nav_obtener_doc(url, quiere_pdf=False):
-    """Descarga y convierte (con caché). Devuelve dict con titulo, tipo, lineas, links."""
+    """Descarga y convierte (con caché). Devuelve dict con titulo, tipo, lineas, links.
+    Si la página pide captcha, prueba caminos alternativos (ver arriba)."""
     clave = ("PDF|" if quiere_pdf else "") + url
     with _nav_lock:
         ent = _nav_docs.get(clave)
@@ -1974,34 +2398,12 @@ def nav_obtener_doc(url, quiere_pdf=False):
             _nav_docs.move_to_end(clave)
             return ent[1]
 
-    final, tipo, datos = _descargar(url)
-    if len(datos) > NAV_MAX_BYTES:
-        doc = {"titulo": "Archivo muy grande", "tipo": "WEB", "url": final, "links": [],
-               "lineas": ["El archivo pasa de 25 MB y no se puede mostrar en la consola."]}
-    elif "pdf" in tipo or datos[:5] == b"%PDF-":
-        titulo, lineas = _pdf_a_lineas(datos)
-        doc = {"titulo": titulo, "tipo": "PDF", "url": final, "links": [], "lineas": lineas}
-    else:
-        html_txt = _decodificar_html(datos, tipo)
-        p = _HtmlATexto(final)
-        try:
-            p.feed(html_txt)
-        except Exception:
-            pass
-        if quiere_pdf:
-            pdf = _buscar_pdf_en_html(html_txt, final, p)
-            if pdf and pdf != url:
-                try:
-                    return nav_obtener_doc(pdf, quiere_pdf=False)
-                except Exception as e:
-                    print(f"[ARGOS-WEB] No se pudo bajar el PDF {pdf}: {e}", flush=True)
-        lineas = _envolver(nav_texto("".join(p.partes)))
-        if quiere_pdf:
-            lineas = ["(No se encontró un PDF libre de este artículo. Se muestra su página web.)", ""] + lineas
-        doc = {"titulo": nav_texto(p.titulo).strip() or _host(final), "tipo": "WEB", "url": final,
-               "links": p.links, "lineas": lineas}
+    doc = _obtener_doc_real(url, quiere_pdf)
+
+    # Los avisos de captcha se guardan solo 1 minuto (quizá luego la página sí abra)
+    guardado = time.time() - (CACHE_TTL_SEG - 60 if doc.get("temporal") else 0)
     with _nav_lock:
-        _nav_docs[clave] = (time.time(), doc)
+        _nav_docs[clave] = (guardado, doc)
         while len(_nav_docs) > 30:
             _nav_docs.popitem(last=False)
     return doc

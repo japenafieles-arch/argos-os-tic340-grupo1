@@ -107,6 +107,14 @@ pasarela, y dice qué hacer. La pasarela elegida se guarda en `pasarela.cfg`
 - En Google Académico, la tecla **P** baja el PDF del artículo (enlace [PDF]
   de Scholar, OpenAlex, Crossref o `citation_pdf_url` de la página) y lo lee
   con el mismo lector. La pasarela usa `pypdf` para sacar el texto.
+- Páginas con captcha: ArgosOS no intenta resolverlos (están hechos para que
+  los resuelva una persona). La pasarela reconoce el captcha (códigos 403/429/503
+  o marcas como `g-recaptcha`, `cf-chl`, "Just a moment...") y busca otro camino:
+  - Wikipedia se lee siempre por su API oficial (`api.php?action=parse`).
+  - Si el PDF de la editorial pide captcha, busca el mismo artículo (por DOI o
+    título) en arXiv, OpenAlex y Semantic Scholar y abre la copia libre.
+  - Otras páginas: muestra la copia guardada en Internet Archive.
+  - Si nada sirve, muestra un mensaje que explica qué pasó y qué hacer.
 
 ## Mejoras basadas en las clases (diciembre 2026)
 
