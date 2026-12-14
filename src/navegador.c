@@ -17,6 +17,7 @@
 #include "scholar.h"
 #include "teclado.h"
 #include "fs.h"
+#include "descargas.h"
 
 #define COLS         80
 #define NAV_LINEAS   20      /* líneas de texto por pantalla (igual que la pasarela) */
@@ -126,6 +127,14 @@ static void copiar_vga(char *dst, int max, const char *src, int len) {
     dst[o] = '\0';
 }
 
+/* Mejora 9: la cola de descargas guarda el texto igual que la tecla G */
+void navegador_copiar_vga(char *dst, int max, const char *src, int len) {
+    copiar_vga(dst, max, src, len);
+}
+
+/* Mejora 9: la cola también necesita pasar direcciones a %XX */
+void navegador_a_url(const char *in, char *out, int max);
+
 /* Texto de ARGOS (glifos VGA) -> URL con %XX en UTF-8 */
 static void pct(char *out, int *p, int max, uint8_t c) {
     const char *h = "0123456789ABCDEF";
@@ -147,6 +156,8 @@ static void a_url(const char *in, char *out, int max) {
     }
     out[p] = '\0';
 }
+
+void navegador_a_url(const char *in, char *out, int max) { a_url(in, out, max); }
 
 /* ---------- Pedido HTTP a la pasarela ---------- */
 /* Devuelve el inicio del cuerpo dentro de rx (o -1) y deja en *fin su largo total */
@@ -311,7 +322,7 @@ static void dibujar_lector(const char *aviso) {
     for (int x = 0; x < 78; x++) kvga_put_cell(x + 1, 23, x < lleno ? 0xDB : 0xB0, 0x08);
 
     if (aviso && aviso[0]) barra_abajo(aviso, 0x1E);
-    else barra_abajo("AvPág: Sig | RePág: Ant | L: Enlace | B: Atrás | D: Ir a | G: Guardar | ESC", 0x1F);
+    else barra_abajo("AvPág/RePág | L: Enlace | B: Atrás | D: Ir a | G: Guardar | A: Descargar | ESC", 0x1F);
     kset_cursor(0, 24);
 }
 
@@ -425,6 +436,13 @@ static void lector(const char *id, const char *url_escrita, int pdf) {
             continue;
         } else if (k == 'g' || k == 'G') {
             guardar_texto(aviso);
+            continue;
+        } else if (k == 'a' || k == 'A') {
+            /* Mejora 9: la página completa se baja en segundo plano */
+            const char *err = 0;
+            int r = descargas_encolar(pdf ? DESC_PDF : DESC_WEB, 1, doc_self, doc_titulo, &err);
+            if (r == 0) n_cpy(aviso, "En la cola de descargas. Sigue leyendo; avisará al terminar.", 76);
+            else if (r < 0) n_cpy(aviso, err ? err : "No se pudo agregar a la cola.", 76);
             continue;
         }
         if (ir) {
@@ -547,7 +565,7 @@ static void pantalla_resultados(void) {
             }
         }
         if (aviso[0]) { barra_abajo(aviso, 0x1E); aviso[0] = '\0'; }
-        else barra_abajo("Arr/Abj o 1-8: Elegir | Enter: Leer | Izq/Der: Págs | N: Nueva | D: Ir a | ESC", 0x1F);
+        else barra_abajo("1-8 | Enter: Leer | A: Descargar | Izq/Der: Págs | N: Nueva | D: Ir a | ESC", 0x1F);
         kset_cursor(0, 3 + sel * 2);
 
         int k = teclado_getkey();
@@ -556,6 +574,12 @@ static void pantalla_resultados(void) {
         else if (k == KEY_DOWN && num_res) sel = (sel + 1) % num_res;
         else if (k >= '1' && k <= '8' && (k - '1') < num_res) sel = k - '1';
         else if (k == KEY_ENTER && num_res) lector(res[sel].id, 0, 0);
+        else if ((k == 'a' || k == 'A') && num_res) {          /* Mejora 9 */
+            const char *err = 0;
+            int r = descargas_encolar(DESC_WEB, 1, res[sel].id, res[sel].titulo, &err);
+            if (r == 0) n_cpy(aviso, "Agregada a la cola de descargas (/Descargas).", 76);
+            else if (r < 0) n_cpy(aviso, err ? err : "No se pudo agregar a la cola.", 76);
+        }
         else if (k == KEY_RIGHT || k == KEY_PGDN) {
             if (!res_mas) n_cpy(aviso, "No hay más resultados.", 76);
             else { char q[96]; n_cpy(q, ultima_busqueda, sizeof(q)); barra_abajo("Buscando...", 0x1E); if (buscar(q, res_pag + 1) > 0) sel = 0; }

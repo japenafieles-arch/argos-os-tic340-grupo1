@@ -403,18 +403,37 @@ int reloj_get_tz(void) {
  * pasa por reloj_hlt(). Antes de dormirla con "hlt" se le da un turno a la
  * tarea de fondo registrada (el servidor web). Es multitarea cooperativa:
  * el servidor avanza mientras el programa de primer plano espera. */
-static void (*tarea_ociosa)(void) = 0;
+/* Mejora 9: ahora puede haber varias tareas de fondo a la vez (el servidor
+ * web y el consumidor de la cola de descargas). En cada pausa de la CPU se
+ * les da un turno a todas, una detrás de otra (como un Round Robin sin
+ * quantum: cada una devuelve el control apenas termina su paso corto). */
+#define MAX_TAREAS_OCIOSAS 4
+static void (*tareas_ociosas[MAX_TAREAS_OCIOSAS])(void);
 static int en_tarea_ociosa = 0;
 
+void reloj_agregar_tarea_ociosa(void (*f)(void)) {
+    if (!f) return;
+    for (int i = 0; i < MAX_TAREAS_OCIOSAS; i++) if (tareas_ociosas[i] == f) return;
+    for (int i = 0; i < MAX_TAREAS_OCIOSAS; i++) {
+        if (!tareas_ociosas[i]) { tareas_ociosas[i] = f; return; }
+    }
+}
+
+void reloj_quitar_tarea_ociosa(void (*f)(void)) {
+    for (int i = 0; i < MAX_TAREAS_OCIOSAS; i++) if (tareas_ociosas[i] == f) tareas_ociosas[i] = 0;
+}
+
+/* Compatibilidad con la Mejora 8: registrar una sola tarea */
 void reloj_set_tarea_ociosa(void (*f)(void)) {
-    tarea_ociosa = f;
+    reloj_agregar_tarea_ociosa(f);
 }
 
 void reloj_hlt(void) {
     if (!irq_encendido) return;
-    if (tarea_ociosa && !en_tarea_ociosa) {
-        en_tarea_ociosa = 1;          /* no volver a entrar si la tarea espera */
-        tarea_ociosa();
+    if (!en_tarea_ociosa) {
+        en_tarea_ociosa = 1;          /* no volver a entrar si una tarea espera */
+        for (int i = 0; i < MAX_TAREAS_OCIOSAS; i++)
+            if (tareas_ociosas[i]) tareas_ociosas[i]();
         en_tarea_ociosa = 0;
     }
     cpu_en_idle = 1;

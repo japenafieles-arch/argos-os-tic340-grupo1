@@ -8,4 +8,7 @@ void recordatorio_tick_segundo(uint32_t ahora);
 void recordatorio_mostrar_pendientes(void);
 void recordatorio_cmd(const char *args);
 
+/* Mejora 9: aviso corto en la barra de arriba (lo usa la cola de descargas) */
+void recordatorio_avisar(const char *texto);
+
 #endif

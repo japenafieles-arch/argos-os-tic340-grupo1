@@ -964,7 +964,27 @@ static int http_leer_codigo(const char *buf, int len) {
     return code;
 }
 
+/* Mejora 9: la conexión TCP de cliente es una sola. Si la cola de descargas
+ * la estaba usando en segundo plano, el programa de primer plano (el que el
+ * usuario está mirando) tiene prioridad: se corta la descarga de fondo y la
+ * cola la repite después. Mientras dure, la cola no toca la red. */
+static int fg_en_uso = 0;
+static int as_es_fondo = 0;            /* 1 = la descarga async es de la cola */
+static uint32_t as_generacion = 0;     /* cambia con cada descarga async nueva */
+
+static void ceder_red_a_primer_plano(void);
+
+static int net_http_get_ex_real(const char *host, uint16_t port, const char *ruta, char *out_buf, int max_len, int *http_code, int cancel_esc);
+
 int net_http_get_ex(const char *host, uint16_t port, const char *ruta, char *out_buf, int max_len, int *http_code, int cancel_esc) {
+    ceder_red_a_primer_plano();
+    fg_en_uso++;
+    int r = net_http_get_ex_real(host, port, ruta, out_buf, max_len, http_code, cancel_esc);
+    fg_en_uso--;
+    return r;
+}
+
+static int net_http_get_ex_real(const char *host, uint16_t port, const char *ruta, char *out_buf, int max_len, int *http_code, int cancel_esc) {
     int rc = http_conectar_y_pedir(host, port, ruta, out_buf, max_len);
     if (rc < 0) return rc;
 
@@ -1036,8 +1056,48 @@ static void http_async_finalizar(int resultado) {
     as_activa    = 0;
 }
 
+/* Primer plano: si la descarga async activa es de la cola, se corta */
+static void ceder_red_a_primer_plano(void) {
+    if (as_activa && as_es_fondo) {
+        net_http_async_cancelar();
+        as_generacion++;              /* la cola verá que su pedido ya no existe */
+    }
+}
+
+static int http_async_iniciar_comun(const char *host, uint16_t port, const char *ruta, char *out_buf, int max_len);
+
 int net_http_async_iniciar(const char *host, uint16_t port, const char *ruta, char *out_buf, int max_len) {
+    ceder_red_a_primer_plano();
+    fg_en_uso++;                      /* el SYN puede tardar: que la cola no entre */
+    int r = http_async_iniciar_comun(host, port, ruta, out_buf, max_len);
+    fg_en_uso--;
+    as_es_fondo = 0;
+    return r;
+}
+
+/* Mejora 9: la cola de descargas pide en segundo plano. Devuelve la
+ * "generación" de su pedido (para saber luego si sigue siendo suyo) o <0. */
+int net_http_async_iniciar_fondo(const char *host, uint16_t port, const char *ruta, char *out_buf, int max_len, uint32_t *gen_out) {
+    if (fg_en_uso || (as_activa && !as_es_fondo)) return -9;   /* la red está ocupada */
+    int r = http_async_iniciar_comun(host, port, ruta, out_buf, max_len);
+    as_es_fondo = 1;
+    if (gen_out) *gen_out = as_generacion;
+    return r;
+}
+
+/* 1 = la red la está usando el primer plano (la cola debe esperar) */
+int net_red_ocupada_primer_plano(void) {
+    return fg_en_uso > 0 || (as_activa && !as_es_fondo);
+}
+
+/* 1 = el pedido de fondo con esa generación sigue vivo o ya terminó bien */
+int net_http_async_es_mia(uint32_t gen) {
+    return as_es_fondo && gen == as_generacion;
+}
+
+static int http_async_iniciar_comun(const char *host, uint16_t port, const char *ruta, char *out_buf, int max_len) {
     if (as_activa) net_http_async_cancelar();
+    as_generacion++;
     as_terminada = 0;
     as_resultado = 0;
     as_codigo    = 0;

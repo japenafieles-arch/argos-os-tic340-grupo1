@@ -37,4 +37,11 @@ void proc_fondo_estado(int slot, uint8_t estado);
 void proc_fondo_liberar(int slot);
 void proc_fondo_sumar_tics(int slot, uint32_t tics);   /* Mejora 8 */
 
+/* Mejora 9: los semáforos bloquean y despiertan procesos (también la shell) */
+#define PROC_SLOT_SHELL 3
+void proc_cambiar_estado(int slot, uint8_t estado);
+const char *proc_nombre_slot(int slot);
+uint32_t    proc_pid_slot(int slot);
+uint8_t     proc_estado_slot(int slot);
+
 #endif

@@ -139,6 +139,31 @@ void proc_fondo_sumar_tics(int slot, uint32_t tics) {
     pcbs[slot].tics_cpu += tics;
 }
 
+/* Mejora 9: un semáforo cambia el estado de quien espera o despierta.
+ * A diferencia de proc_fondo_estado(), sirve también para la shell (slot 3),
+ * que es el "productor" de la cola de descargas. */
+void proc_cambiar_estado(int slot, uint8_t estado) {
+    if (slot < 0 || slot >= MAX_PROCS) return;
+    if (pcbs[slot].estado == PROC_LIBRE) return;
+    if (pcbs[slot].estado != estado) pcbs[slot].cambios_ctx++;
+    pcbs[slot].estado = estado;
+}
+
+const char *proc_nombre_slot(int slot) {
+    if (slot < 0 || slot >= MAX_PROCS || pcbs[slot].estado == PROC_LIBRE) return "?";
+    return pcbs[slot].nombre;
+}
+
+uint32_t proc_pid_slot(int slot) {
+    if (slot < 0 || slot >= MAX_PROCS) return 0;
+    return pcbs[slot].pid;
+}
+
+uint8_t proc_estado_slot(int slot) {
+    if (slot < 0 || slot >= MAX_PROCS) return PROC_LIBRE;
+    return pcbs[slot].estado;
+}
+
 void proc_fondo_liberar(int slot) {
     if (slot < FONDO_PRIMER_SLOT || slot >= MAX_PROCS) return;
     pcbs[slot].estado = PROC_LIBRE;

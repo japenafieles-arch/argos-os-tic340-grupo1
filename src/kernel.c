@@ -17,6 +17,7 @@
 #include "navegador.h"
 #include "servidor_web.h"
 #include "basedatos.h"
+#include "descargas.h"
 
 #define VGA_ADDR 0xB8000
 #define COLS 80
@@ -1025,7 +1026,7 @@ void kernel_imprimir_prompt(void) {
 static const char * const lista_comandos[] = {
     "2048", "agenda", "ahorcado", "apagar", "apps", "archivos", "autoguardado", "ayuda", "bd", "bloques",
     "buscar", "calc", "calculadora", "calendario", "cat", "cd", "chmod",
-    "clear", "clip", "cp", "cronometro", "culebrita", "date", "df", "dns",
+    "clear", "clip", "cp", "cronometro", "culebrita", "date", "descargar", "descargas", "df", "dns",
     "echo", "edit", "ejecutar", "find", "guardar", "help", "hora", "http",
     "inicio", "juegos", "kbd", "limpiar", "log", "logo", "logout", "ls",
     "mem", "menu", "mkdir", "monitor", "mv", "net", "ping", "pomodoro",
@@ -1590,6 +1591,7 @@ static void mostrar_ayuda(void) {
     ayuda_linea("calc / agenda / timer", "Calculadora, calendario con tareas y Pomodoro");
     ayuda_linea("bd crear/insertar/buscar", "Mini base de datos con tablas (bd ayuda)");
     ayuda_linea("recordar <min> <txt>", "Aviso en segundo plano (recordar 30s ..., recordatorios)");
+    ayuda_linea("descargar <dir>", "Cola de descargas de fondo (descargas [ver|sem|pausa])");
     ayuda_linea("juegos / snake / 2048", "Juegos: Snake, 2048 y Ahorcado (ahorcado)");
     ayuda_linea("menu / archivos / salir", "Menú Fácil, Explorador, cerrar sesión o apagar");
     kset_color(0x08);
@@ -1996,6 +1998,8 @@ static void ejecutar_comando_simple(const char *linea_in) {
     else if (igual(cmd, "yt") || igual(cmd, "youtube")) youtube_cmd(arg);
     else if (igual(cmd, "web") || igual(cmd, "navegador")) navegador_cmd(arg);   /* Modulo 10 */
     else if (igual(cmd, "servidor")) servidor_web_cmd(arg);   /* Modulo 11 */
+    else if (igual(cmd, "descargas")) descargas_cmd(arg);     /* Mejora 9 */
+    else if (igual(cmd, "descargar")) descargar_cmd(arg);     /* Mejora 9 */
     else if (igual(cmd, "bd")) bd_cmd(arg);                   /* Mejora 7 */
     else if (igual(cmd, "kbd") || igual(cmd, "teclado")) teclado_cmd_kbd(arg);
     else if (igual(cmd, "tema")) cmd_tema(arg);
@@ -2057,6 +2061,7 @@ void kernel_main(uint32_t magic, uint32_t mbi_dir) {
     kprint("Iniciando hardware de red (PCI + Intel e1000 + DHCP)...\n");
     net_init();
     scholar_init();
+    descargas_init();      /* Mejora 9: semáforos y proceso consumidor */
     audit_registrar(LOG_INFO, "sistema", "ARRANQUE",
                     estado_fs == 0 ? "Kernel listo + TIC340FS ATA" :
                     (estado_fs == -3 ? "TIC340FS recuperado tras daños" : "Kernel listo (FS en RAM)"));

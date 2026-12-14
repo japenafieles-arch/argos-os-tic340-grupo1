@@ -1134,14 +1134,14 @@ static int encender(void) {
         for (int i = 0; i < n; i++)
             if (w_igual(lista[i].nombre, "servidor_web")) pid_servidor = lista[i].pid;
     }
-    reloj_set_tarea_ociosa(tarea_fondo);
+    reloj_agregar_tarea_ociosa(tarea_fondo);
     audit_registrar(LOG_INFO, kernel_usuario_corto(), "WEB", "Servidor web encendido (puerto 80)");
     return 0;
 }
 
 static void apagar(void) {
     if (!servidor_activo) return;
-    reloj_set_tarea_ociosa(0);
+    reloj_quitar_tarea_ociosa(tarea_fondo);   /* Mejora 9: hay varias tareas */
     for (int i = 0; i < MAX_CONEX; i++) {
         if (conex[i].estado != C_LIBRE)
             net_tcp_enviar(conex[i].ip, SERVIDOR_WEB_PUERTO, conex[i].puerto, conex[i].snd_nxt, 0, TCP_RST, 0, 0, 0, 0);

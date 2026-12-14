@@ -20,6 +20,10 @@ int  net_http_async_avanzar(void);
 int  net_http_async_activa(void);
 int  net_http_async_resultado(int *http_code);
 void net_http_async_cancelar(void);
+/* Mejora 9: cola de descargas (segundo plano, cede la red al primer plano) */
+int  net_http_async_iniciar_fondo(const char *host, uint16_t port, const char *ruta, char *out_buf, int max_len, uint32_t *gen_out);
+int  net_http_async_es_mia(uint32_t gen);
+int  net_red_ocupada_primer_plano(void);
 
 /* Módulo 11: piezas que usa el servidor web */
 void net_procesar_paquetes(void);

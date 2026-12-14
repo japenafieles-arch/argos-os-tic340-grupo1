@@ -46,7 +46,7 @@ endif
 # El orden es el mismo que en el comando "ld" original.
 ASM_SRCS := boot.s cpu.s
 C_SRCS   := reloj.c proc.c audit.c pci.c e1000.c net.c scholar.c youtube.c navegador.c servidor_web.c \
-            monitor.c apps.c juegos.c ui.c teclado.c ata.c fs.c mem.c tuberia.c recordatorio.c basedatos.c kernel.c
+            monitor.c apps.c juegos.c ui.c teclado.c ata.c fs.c mem.c tuberia.c recordatorio.c basedatos.c semaforo.c descargas.c kernel.c
 
 OBJS := $(addprefix $(BUILD_DIR)/,$(ASM_SRCS:.s=.o) $(C_SRCS:.c=.o))
 

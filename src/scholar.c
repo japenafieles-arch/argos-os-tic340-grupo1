@@ -6,6 +6,7 @@
  *    copiar cita al portapapeles (Ctrl+V) y guardar citas en TIC340FS
  */
 #include "scholar.h"
+#include "descargas.h"
 #include "net.h"
 #include "fs.h"
 #include "teclado.h"
@@ -853,7 +854,7 @@ static void scholar_visor(void) {
             kvga_texto_en(1, 24, 0x1E, aviso);
             aviso[0] = '\0';
         } else {
-            kvga_texto_en(1, 24, 0x1F, "Arr/Abj | Izq/Der: Págs | P: Leer PDF | G: Guardar | C: APA | N: Nueva | ESC");
+            kvga_texto_en(1, 24, 0x1F, "Izq/Der: Págs | P: Leer PDF | A: Bajar PDF | G: Guardar | C: APA | N | ESC");
         }
         kset_cursor(0, 3 + sel);
 
@@ -918,6 +919,16 @@ static void scholar_visor(void) {
                 } else {
                     s_scpy(aviso, err ? err : "Error al guardar cita", sizeof(aviso));
                 }
+            }
+        } else if (k == 'a' || k == 'A') {
+            /* Mejora 9: el PDF se baja en segundo plano a /Descargas */
+            if (!it->rid[0]) {
+                s_scpy(aviso, "Este resultado no tiene enlace al artículo.", sizeof(aviso));
+            } else {
+                const char *err = 0;
+                int r = descargas_encolar(DESC_PDF, 1, it->rid, it->title, &err);
+                if (r == 0) s_scpy(aviso, "PDF en la cola de descargas: sigue buscando, avisará al terminar.", sizeof(aviso));
+                else if (r < 0) s_scpy(aviso, err ? err : "No se pudo agregar a la cola.", sizeof(aviso));
             }
         } else if (k == 'p' || k == 'P') {
             /* Modulo 10: descargar el PDF del artículo y leerlo en la consola */

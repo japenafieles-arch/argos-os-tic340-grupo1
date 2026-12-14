@@ -10,6 +10,7 @@
  */
 #include <stdint.h>
 #include "youtube.h"
+#include "descargas.h"
 #include "net.h"
 #include "scholar.h"
 #include "teclado.h"
@@ -858,7 +859,17 @@ static int yt_precarga_usar(void) {
     return yt_parsear_batch(yt_rx_buf, n) > 0 ? 1 : 0;
 }
 
+static void youtube_reproducir_real(const char *vid, const char *titulo, const char *canal);
+
+/* Mejora 9: mientras se ve un video, la cola de descargas no usa la red
+ * (el video la necesita entera para ir fluido). */
 static void youtube_reproducir(const char *vid, const char *titulo, const char *canal) {
+    descargas_pausa_video(1);
+    youtube_reproducir_real(vid, titulo, canal);
+    descargas_pausa_video(0);
+}
+
+static void youtube_reproducir_real(const char *vid, const char *titulo, const char *canal) {
     kvga_barra_titulo("ARGOS - YOUTUBE");
     kvga_limpiar_area(1, 23, 0x07);
     kvga_dibujar_caja(YT_X0, YT_Y0, YT_W + 2, YT_H + 2, 0x00, 0x0F);

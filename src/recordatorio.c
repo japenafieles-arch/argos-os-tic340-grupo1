@@ -35,7 +35,7 @@ extern int  kernel_pantalla_texto_ok(void);
 #define REC_MAX       5          /* recordatorios a la vez */
 #define REC_TXT       48         /* largo máximo del mensaje */
 #define AVISO_SEG     15         /* segundos que dura el aviso en la barra */
-#define BARRA_ANCHO   70         /* columnas 0..69 (la 71..78 es el reloj) */
+#define BARRA_ANCHO   71         /* columnas 0..70 (la 71..78 es el reloj) */
 
 typedef struct {
     int      activo;             /* 1 = esperando, 2 = ya sonó (falta mostrarlo en consola) */
@@ -68,13 +68,30 @@ static void altavoz_apagar(void) {
     outb(0x61, (uint8_t)(inb(0x61) & 0xFC));
 }
 
+/* Mejora 9: avisos de otros procesos (la cola de descargas). Se muestran
+ * con el mismo mecanismo, en verde y durante menos tiempo. */
+#define AVISO_EXT_SEG 6
+static char         aviso_ext[64];
+static volatile int aviso_ext_pend = 0;      /* 1 = hay que mostrarlo */
+static volatile int aviso_ext_consola = 0;   /* 1 = falta repetirlo en la consola */
+static volatile int aviso_es_ext = 0;        /* el aviso en pantalla es externo */
+
+void recordatorio_avisar(const char *texto) {
+    int i = 0;
+    while (texto && texto[i] && i < (int)sizeof(aviso_ext) - 1) { aviso_ext[i] = texto[i]; i++; }
+    aviso_ext[i] = '\0';
+    aviso_ext_consola = 1;
+    aviso_ext_pend = 1;              /* lo dibuja la IRQ0 en el siguiente segundo */
+}
+
 /* ---------- Dibujo del aviso en la fila 0 ---------- */
 static void dibujar_aviso(int parpadeo) {
     uint8_t color = parpadeo ? 0x4F : 0xE0;   /* blanco/rojo o negro/amarillo */
     const char *ini = " RECORDATORIO: ";
+    const char *t = (aviso_idx >= 0) ? recs[aviso_idx].texto : "";
+    if (aviso_es_ext) { color = parpadeo ? 0x2F : 0xA0; ini = " DESCARGAS: "; t = aviso_ext; }
     int x = 0;
     for (int i = 0; ini[i] && x < BARRA_ANCHO; i++) vga[x++] = (uint16_t)((color << 8) | (uint8_t)ini[i]);
-    const char *t = recs[aviso_idx].texto;
     for (int i = 0; t[i] && x < BARRA_ANCHO; i++) vga[x++] = (uint16_t)((color << 8) | (uint8_t)t[i]);
     while (x < BARRA_ANCHO) vga[x++] = (uint16_t)((color << 8) | ' ');
 }
@@ -93,7 +110,22 @@ void recordatorio_tick_segundo(uint32_t ahora) {
             proc_fondo_estado(recs[aviso_idx].slot_pcb, PROC_TERM);
             aviso_idx = -1;
         }
+        if (aviso_restante == 0) aviso_es_ext = 0;
         return;   /* un aviso a la vez; los demás esperan al siguiente segundo */
+    }
+
+    /* 1b) Mejora 9: aviso de la cola de descargas */
+    if (aviso_ext_pend) {
+        aviso_ext_pend = 0;
+        aviso_es_ext = 1;
+        aviso_idx = -1;
+        aviso_restante = AVISO_EXT_SEG;
+        if (kernel_pantalla_texto_ok()) {
+            for (int k = 0; k < BARRA_ANCHO; k++) barra_guardada[k] = vga[k];
+            dibujar_aviso(1);
+        }
+        altavoz_encender(660);
+        return;
     }
 
     /* 2) Revisar si a algún recordatorio bloqueado le llegó la hora. */
@@ -114,6 +146,12 @@ void recordatorio_tick_segundo(uint32_t ahora) {
 
 /* Lo llama la consola antes de cada prompt: repite en texto los que sonaron. */
 void recordatorio_mostrar_pendientes(void) {
+    if (aviso_ext_consola) {                         /* Mejora 9 */
+        aviso_ext_consola = 0;
+        kset_color(0x0A); kprint("[Descargas] ");
+        kset_color(0x0F); kprint(aviso_ext); kputc('\n');
+        kset_color(0x07);
+    }
     for (int i = 0; i < REC_MAX; i++) {
         if (recs[i].activo != 2) continue;
         kset_color(0x0E); kprint("[Recordatorio] ");
