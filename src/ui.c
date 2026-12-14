@@ -211,7 +211,7 @@ static int popup_elegir_crear(void) {
     while (1) {
         kvga_dibujar_caja(x0, y0, ancho, alto, kcol_caja(), kcol_borde());
         kvga_texto_en(x0 + 16, y0 + 2, kcol_caja_tit(), "¿QUÉ DESEAS CREAR?");
-        kvga_texto_en(x0 + 6, y0 + 3, kcol_caja(), "Elige si quieres escribir una nota o hacer carpeta:");
+        kvga_texto_en(x0 + 6, y0 + 3, kcol_caja(), "Elige: escribir una nota o crear una carpeta");
 
         kvga_texto_en(x0 + 6,  y0 + 5, op == 0 ? kcol_sel() : kcol_caja_ten(), " [ 1. Archivo .txt ] ");
         kvga_texto_en(x0 + 31, y0 + 5, op == 1 ? kcol_sel() : kcol_caja_ten(), " [ 2. Nueva Carpeta ] ");

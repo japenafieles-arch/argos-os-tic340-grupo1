@@ -938,8 +938,14 @@ static int cmd_energia(int es_reboot) {
             kprint(es_reboot ? "Reinicio cancelado.\n" : "Suspensión cancelada.\n");
             return 0;
         }
-        if (dec == 0) {
-            fs_save();
+        if (dec == 0 && fs_save() != 0) {
+            /* Depuración: antes se reiniciaba aunque el guardado fallara
+             * y se perdían los cambios. Ahora se cancela y se avisa. */
+            kset_color(0x0C);
+            kprint(es_reboot ? "No se pudo guardar: reinicio cancelado para no perder cambios.\n"
+                             : "No se pudo guardar: suspensión cancelada para no perder cambios.\n");
+            kset_color(0x07);
+            return 0;
         }
     }
 
