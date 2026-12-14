@@ -87,6 +87,7 @@ int fs_copiar_silencioso(const char *origen, const char *destino, const char **e
 int fs_mover_silencioso(const char *origen, const char *destino, const char **err_out);
 int fs_eliminar_silencioso(const char *nombre, const char **err_out);
 int fs_save_silencioso(const char **err_out);
+int fs_guardado_emergencia(const char **err_out);   /* Depuración: al caer el sistema */
 int fs_buscar_resultados(const char *patron, fs_find_hit_t *out, int max_out);
 void fs_ruta_actual_str(char *out, int max_len);
 int  fs_leer_raiz_archivo(const char *nombre, char *out, int max_len);

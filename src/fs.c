@@ -1720,6 +1720,13 @@ int fs_eliminar_silencioso(const char *nombre, const char **err_out) {
     return 0;
 }
 
+/* Depuración: lo llama detener() (mem.c) cuando el sistema cae por una
+ * excepción. No revisa el rol: los cambios son del usuario que estaba
+ * trabajando y es mejor no perderlos. */
+int fs_guardado_emergencia(const char **err_out) {
+    return escribir_fs_completo(err_out);
+}
+
 int fs_save_silencioso(const char **err_out) {
     if (rol_actual == ROL_INVITADO) {
         audit_registrar(LOG_ALERT, kernel_usuario_corto(), "DENEGADO", "Invitado intento guardar disco");

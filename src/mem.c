@@ -1,4 +1,5 @@
 #include "mem.h"
+#include "fs.h"
 #include "reloj.h"
 
 extern void kprint(const char *s);
@@ -147,7 +148,19 @@ static void detener(const char *motivo, regs_t *r) {
     kprint_hex(r->eip, 8);
     kprint(" error=");
     kprint_hex(r->error, 2);
-    kprint(" \n Sistema detenido. Reinicia la máquina virtual. ");
+    kprint(" \n");
+    /* Depuración: guardado de emergencia. Si hay archivos sin guardar,
+     * se intenta escribirlos antes de detener el sistema. Si el fallo
+     * ocurre DURANTE este guardado, no se vuelve a intentar (bandera). */
+    static int en_emergencia = 0;
+    if (!en_emergencia && fs_hay_cambios() && fs_estado_disco() != -2) {
+        en_emergencia = 1;
+        const char *err = 0;
+        kprint(fs_guardado_emergencia(&err) == 0
+               ? " Tus archivos se guardaron en el disco antes de detenerse. \n"
+               : " No se pudieron guardar los últimos cambios. \n");
+    }
+    kprint(" Sistema detenido. Reinicia la máquina virtual. ");
     kset_color(C_NORMAL);
     for (;;) __asm__ volatile("cli; hlt");
 }
