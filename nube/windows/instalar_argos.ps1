@@ -104,10 +104,38 @@ sh.Run """$Python"" -u ""$Gateway""", 0, False
 $Lanzador = Join-Path $Destino 'pasarela_oculta.vbs'
 Set-Content -Path $Lanzador -Value $vbs -Encoding Unicode
 
-# Carpeta "Inicio" del usuario: todo lo que esté ahí se abre al iniciar sesión
-$Inicio = [Environment]::GetFolderPath('Startup')
-Copy-Item $Lanzador (Join-Path $Inicio 'ArgosOS Pasarela.vbs') -Force
-Bien "Se encenderá sola cada vez que inicies Windows"
+# Carpeta "Inicio" del usuario: todo lo que esté ahí se abre al iniciar sesión.
+# En un Windows recién instalado esa carpeta puede no existir todavía y
+# GetFolderPath('Startup') devuelve una cadena vacía: por eso se pide con la
+# opción "Create" y, si aun así no sale, se arma la ruta a mano y se crea.
+$Inicio = ''
+try {
+    $Inicio = [Environment]::GetFolderPath([Environment+SpecialFolder]::Startup,
+                                           [Environment+SpecialFolderOption]::Create)
+} catch {}
+if ([string]::IsNullOrWhiteSpace($Inicio)) {
+    $Inicio = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Startup'
+}
+$EnInicio = $false
+try {
+    New-Item -ItemType Directory -Force -Path $Inicio -ErrorAction Stop | Out-Null
+    Copy-Item $Lanzador (Join-Path $Inicio 'ArgosOS Pasarela.vbs') -Force -ErrorAction Stop
+    $EnInicio = $true
+} catch {}
+if (-not $EnInicio) {
+    # Plan B: la lista "Run" del registro del usuario también abre programas al iniciar sesión
+    try {
+        Set-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' `
+            -Name 'ArgosOS Pasarela' -Value "wscript.exe `"$Lanzador`"" -ErrorAction Stop
+        $EnInicio = $true
+    } catch {}
+}
+if ($EnInicio) {
+    Bien "Se encenderá sola cada vez que inicies Windows"
+} else {
+    Aviso "No se pudo poner la pasarela en el Inicio de Windows."
+    Aviso "Cada vez que prendas el PC, abre: $Lanzador"
+}
 
 # ¿Ya está encendida? Si no, encenderla ahora
 # Devuelve el puerto donde responde una pasarela de ARGOS (47810-47812), o $null.
