@@ -29,6 +29,7 @@ extern void kvga_dibujar_caja(int x0, int y0, int ancho, int alto, uint8_t fondo
 extern void kvga_barra_titulo(const char *t);
 extern void kvga_limpiar_area(int y_ini, int y_fin, uint8_t color);
 extern void kset_cursor(int x, int y);
+extern void kvga_put_cell(int x, int y, uint8_t ch, uint8_t color);
 extern const char *kernel_usuario_corto(void);
 
 extern int     kernel_get_tema(void);
@@ -1032,23 +1033,311 @@ void apps_timer(void) {
     }
 }
 
+/* ==================== 4. CONVERSOR DE UNIDADES (Mejora 11) ====================
+ * Para la escuela y la vida diaria: el usuario escribe una cantidad, elige
+ * su unidad y ve al instante cuánto es en TODAS las demás unidades de esa
+ * categoría (longitud, peso, temperatura, tiempo, volumen, velocidad, área
+ * y datos informáticos).
+ *
+ * Sin FPU: los números se guardan como enteros multiplicados por 1 000 000
+ * (6 decimales, "punto fijo"). Cada unidad se describe como una fracción
+ * num/den de la unidad base de su categoría: 1 pulgada = 254/10 mm.
+ *     valor_base = valor * num_origen / den_origen
+ *     resultado  = valor_base * den_destino / num_destino
+ * La temperatura no es proporcional (0 °C no es 0 °F) y se calcula aparte.
+ */
+#define CONV_ESC 1000000LL          /* 6 decimales */
+
+typedef struct {
+    const char *nombre;             /* "kilómetros" */
+    const char *simbolo;            /* "km" */
+    int64_t     num, den;           /* 1 unidad = num/den de la unidad base */
+} unidad_t;
+
+typedef struct {
+    const char     *nombre;
+    const unidad_t *u;
+    int             n;
+} categoria_t;
+
+static const unidad_t u_longitud[] = {
+    { "milímetros",  "mm", 1, 1 },        { "centímetros", "cm", 10, 1 },
+    { "metros",      "m",  1000, 1 },     { "kilómetros",  "km", 1000000, 1 },
+    { "pulgadas",    "in", 254, 10 },     { "pies",        "ft", 3048, 10 },
+    { "yardas",      "yd", 9144, 10 },    { "millas",      "mi", 1609344, 1 },
+};
+static const unidad_t u_masa[] = {
+    { "miligramos",  "mg", 1, 1000 },     { "gramos",      "g",  1, 1 },
+    { "kilogramos",  "kg", 1000, 1 },     { "toneladas",   "t",  1000000, 1 },
+    { "onzas",       "oz", 28349523, 1000000 }, { "libras", "lb", 45359237, 100000 },
+    { "arrobas (25 lb)", "@", 1133980925, 100000 },
+};
+static const unidad_t u_temp[] = {          /* num/den no se usan */
+    { "grados Celsius",    "C", 1, 1 }, { "grados Fahrenheit", "F", 1, 1 }, { "Kelvin", "K", 1, 1 },
+};
+static const unidad_t u_tiempo[] = {
+    { "segundos", "s", 1, 1 },        { "minutos", "min", 60, 1 },  { "horas", "h", 3600, 1 },
+    { "días",     "d", 86400, 1 },    { "semanas", "sem", 604800, 1 }, { "años (365 días)", "a", 31536000, 1 },
+};
+static const unidad_t u_volumen[] = {
+    { "mililitros", "ml", 1, 1 },     { "litros", "l", 1000, 1 },   { "metros cúbicos", "m3", 1000000, 1 },
+    { "cucharadas", "cda", 15, 1 },   { "tazas", "taza", 240, 1 },  { "galones (EE.UU.)", "gal", 3785411784LL, 1000000 },
+};
+static const unidad_t u_velocidad[] = {     /* base: metros por hora */
+    { "kilómetros por hora", "km/h", 1000, 1 }, { "metros por segundo", "m/s", 3600, 1 },
+    { "millas por hora", "mph", 1609344, 1000 }, { "nudos", "kn", 1852, 1 },
+};
+static const unidad_t u_area[] = {          /* base: metros cuadrados */
+    { "centímetros cuadrados", "cm2", 1, 10000 }, { "metros cuadrados", "m2", 1, 1 },
+    { "hectáreas", "ha", 10000, 1 },  { "kilómetros cuadrados", "km2", 1000000, 1 },
+    { "acres", "acre", 40468564, 10000 },
+};
+static const unidad_t u_datos[] = {         /* base: bytes (1 KB = 1024 B, Clase 9) */
+    { "bits", "bit", 1, 8 },          { "bytes", "B", 1, 1 },       { "kilobytes", "KB", 1024, 1 },
+    { "megabytes", "MB", 1048576, 1 }, { "gigabytes", "GB", 1073741824LL, 1 },
+};
+
+#define N_CATEG 8
+static const categoria_t categorias[N_CATEG] = {
+    { "Longitud",     u_longitud,  8 }, { "Peso / Masa",  u_masa,      7 },
+    { "Temperatura",  u_temp,      3 }, { "Tiempo",       u_tiempo,    6 },
+    { "Volumen",      u_volumen,   6 }, { "Velocidad",    u_velocidad, 4 },
+    { "Área",         u_area,      5 }, { "Datos (informática)", u_datos, 5 },
+};
+
+/* a * num / den sin desbordar tan pronto: (a/den)*num + (a%den)*num/den */
+static int conv_muldiv(int64_t a, int64_t num, int64_t den, int64_t *out) {
+    int neg = a < 0;
+    uint64_t ua = neg ? (uint64_t)(-a) : (uint64_t)a, rem = 0;
+    uint64_t q = udivmod64(ua, (uint64_t)den, &rem);
+    if (q != 0 && (uint64_t)num > udivmod64(0x7FFFFFFFFFFFFFFFULL, q, 0)) return -1;   /* demasiado grande */
+    uint64_t r = q * (uint64_t)num + udivmod64(rem * (uint64_t)num, (uint64_t)den, 0);
+    *out = neg ? -(int64_t)r : (int64_t)r;
+    return 0;
+}
+
+/* Convierte v (x1e6) de la unidad "de" a la unidad "a" de la categoría c */
+static int conv_calcular(int c, int de, int a, int64_t v, int64_t *out) {
+    if (c == 2) {                          /* temperatura: pasar por Celsius */
+        int64_t cel;
+        if (de == 0) cel = v;
+        else if (de == 1) { if (conv_muldiv(v - 32 * CONV_ESC, 5, 9, &cel)) return -1; }
+        else cel = v - 273150000LL;
+        if (a == 0) *out = cel;
+        else if (a == 1) { int64_t t; if (conv_muldiv(cel, 9, 5, &t)) return -1; *out = t + 32 * CONV_ESC; }
+        else *out = cel + 273150000LL;
+        return 0;
+    }
+    const unidad_t *u = categorias[c].u;
+    int64_t base;
+    if (conv_muldiv(v, u[de].num, u[de].den, &base)) return -1;
+    return conv_muldiv(base, u[a].den, u[a].num, out);
+}
+
+/* Número x1e6 a texto: "1234.5", "0.000012"; muy grande o muy chico se avisa */
+static void conv_a_str(int64_t v, char *out, int max) {
+    int p = 0;
+    uint64_t u;
+    if (v < 0) { out[p++] = '-'; u = (uint64_t)(-v); } else u = (uint64_t)v;
+    uint64_t frac = 0;
+    uint64_t ent = udivmod64(u, (uint64_t)CONV_ESC, &frac);
+    char eb[24];
+    i64_u_str(ent, eb);
+    /* separador de miles para leerlo fácil: 1 609 344 */
+    int le = ap_slen(eb);
+    for (int i = 0; i < le && p < max - 2; i++) {
+        out[p++] = eb[i];
+        int quedan = le - 1 - i;
+        if (quedan > 0 && quedan % 3 == 0 && p < max - 2) out[p++] = ' ';
+    }
+    if (frac && p < max - 8) {
+        char fb[7];
+        uint64_t f = frac;
+        for (int i = 5; i >= 0; i--) { uint64_t r = 0; f = udivmod64(f, 10ULL, &r); fb[i] = (char)('0' + (int)r); }
+        int lf = 6;
+        while (lf > 0 && fb[lf - 1] == '0') lf--;
+        /* Si la parte entera es grande, con 2 decimales basta */
+        if (ent >= 1000 && lf > 2) lf = 2;
+        while (lf > 0 && fb[lf - 1] == '0') lf--;
+        if (lf > 0) { out[p++] = '.'; for (int i = 0; i < lf; i++) out[p++] = fb[i]; }
+    }
+    if (p == 0 || (p == 1 && out[0] == '-')) out[p++] = '0';
+    out[p] = '\0';
+    if (v != 0 && ent == 0 && frac == 0) ap_scpy(out, "casi 0", max);
+}
+
+/* Lee la cantidad escrita (acepta coma decimal y operaciones: 3*2,5) */
+static int conv_leer(const char *txt, int64_t *v_e6, const char **err) {
+    char tmp[40];
+    int n = 0;
+    for (int i = 0; txt[i] && n < 39; i++) tmp[n++] = (txt[i] == ',') ? '.' : txt[i];
+    tmp[n] = '\0';
+    int64_t v4 = 0;
+    if (calc_evaluar(tmp, &v4, err) != 0) return -1;
+    if (v4 > 900000000000000LL || v4 < -900000000000000LL) { if (err) *err = "Número demasiado grande"; return -1; }
+    *v_e6 = v4 * 100;                     /* de x10 000 a x1 000 000 */
+    return 0;
+}
+
+void apps_conversor(void) {
+    int c = 0, de = 2;                    /* empieza en Longitud, metros */
+    char cant[24] = "1";
+    int len = 1;
+    while (1) {
+        const categoria_t *cat = &categorias[c];
+        if (de >= cat->n) de = 0;
+        kvga_barra_titulo("ARGOS - CONVERSOR DE UNIDADES");
+        kvga_limpiar_area(1, 23, kcol_fondo());
+
+        /* Fila 2: categorías (Izq/Der) */
+        kvga_texto_en(3, 2, kcol_acento(), "Categoría:");
+        kvga_texto_en(15, 2, kcol_tenue(), "<");
+        kvga_texto_en(17, 2, kcol_sel(), " ");
+        kvga_texto_en(18, 2, kcol_sel(), cat->nombre);
+        int lc = 0;
+        for (int i = 0; cat->nombre[i]; i++) if (((uint8_t)cat->nombre[i] & 0xC0) != 0x80) lc++;
+        kvga_texto_en(18 + lc, 2, kcol_sel(), " ");
+        kvga_texto_en(20 + lc, 2, kcol_tenue(), ">");
+        char pos_s[10] = { '(', (char)('1' + c), ' ', 'd', 'e', ' ', '8', ')', '\0', '\0' };
+        kvga_texto_en(24 + lc, 2, kcol_tenue(), pos_s);
+
+        /* Fila 4: cantidad y unidad de origen (Arr/Abj) */
+        kvga_dibujar_caja(3, 3, 74, 5, kcol_caja(), kcol_borde());
+        kvga_texto_en(5, 5, kcol_caja(), "Cantidad:");
+        char campo[17];
+        for (int i = 0; i < 16; i++) campo[i] = ' ';
+        campo[16] = '\0';
+        kvga_texto_en(15, 5, 0x0F, campo);
+        kvga_texto_en(15, 5, 0x0F, cant);
+        kvga_texto_en(33, 5, kcol_caja(), "en");
+        kvga_texto_en(36, 5, kcol_sel(), " ");
+        kvga_texto_en(37, 5, kcol_sel(), cat->u[de].nombre);
+        int lu = 0;
+        for (int i = 0; cat->u[de].nombre[i]; i++) if (((uint8_t)cat->u[de].nombre[i] & 0xC0) != 0x80) lu++;
+        kvga_texto_en(37 + lu, 5, kcol_sel(), " ");
+        kvga_put_cell(39 + lu, 5, 0x12, kcol_caja());   /* ↕ */
+
+        /* Filas 9..: la cantidad en todas las unidades */
+        int64_t v = 0;
+        const char *err = 0;
+        int ok = (len > 0) && conv_leer(cant, &v, &err) == 0;
+        kvga_texto_en(3, 9, kcol_titulo(), "Equivale a:");
+        if (!ok) {
+            kvga_texto_en(5, 11, kcol_aviso(), len ? (err ? err : "Cantidad no válida") : "Escribe una cantidad (ej: 2,5).");
+        } else {
+            for (int i = 0; i < cat->n; i++) {
+                int y = 11 + i;
+                int64_t r = 0;
+                char rs[40];
+                if (conv_calcular(c, de, i, v, &r) != 0) ap_scpy(rs, "demasiado grande", sizeof(rs));
+                else conv_a_str(r, rs, sizeof(rs));
+                uint8_t col = (i == de) ? kcol_tenue() : kcol_dato();
+                int lr = ap_slen(rs);
+                kvga_texto_en(32 - lr, y, i == de ? kcol_tenue() : kcol_ok(), rs);
+                kvga_texto_en(34, y, col, cat->u[i].simbolo);
+                kvga_texto_en(42, y, kcol_tenue(), cat->u[i].nombre);
+            }
+        }
+        if (c == 7)
+            kvga_texto_en(3, 21, kcol_tenue(), "En informática 1 KB = 1024 bytes (2 elevado a 10), como en la Clase 9.");
+
+        barra_inf("Escribe la cantidad | Arr/Abj: unidad | Izq/Der: categoría | ESC: Salir", 0);
+        kset_cursor(15 + len, 5);
+
+        int k = teclado_getkey();
+        if (k == KEY_ESC) break;
+        else if (k == KEY_LEFT)  { c = (c + N_CATEG - 1) % N_CATEG; de = 0; }
+        else if (k == KEY_RIGHT || k == KEY_TAB) { c = (c + 1) % N_CATEG; de = 0; }
+        else if (k == KEY_UP)    de = (de + cat->n - 1) % cat->n;
+        else if (k == KEY_DOWN)  de = (de + 1) % cat->n;
+        else if (k == KEY_BS)    { if (len > 0) cant[--len] = '\0'; }
+        else if (k == KEY_DEL)   { len = 0; cant[0] = '\0'; }
+        else if (((k >= '0' && k <= '9') || k == '.' || k == ',' || k == '-' || k == '+' ||
+                  k == '*' || k == '/' || k == '(' || k == ')') && len < 15) {
+            cant[len++] = (char)k;
+            cant[len] = '\0';
+        }
+    }
+}
+
+/* Consola: convertir <cantidad> <de> <a>   (ej: convertir 5 km mi) */
+static int conv_buscar_simbolo(const char *s, int len, int *cat, int *uni) {
+    for (int c = 0; c < N_CATEG; c++)
+        for (int i = 0; i < categorias[c].n; i++) {
+            const char *sym = categorias[c].u[i].simbolo;
+            int k = 0, igual = 1;
+            for (; k < len && sym[k]; k++) {
+                char a = s[k], b = sym[k];
+                if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+                if (b >= 'A' && b <= 'Z') b = (char)(b + 32);
+                if (a != b) { igual = 0; break; }
+            }
+            if (igual && k == len && sym[k] == '\0') { *cat = c; *uni = i; return 0; }
+        }
+    return -1;
+}
+
+void apps_cmd_convertir(const char *args) {
+    while (*args == ' ') args++;
+    if (!*args) { apps_conversor(); kclear(); return; }
+    const char *p[3]; int l[3]; int n = 0;
+    const char *s = args;
+    while (*s && n < 3) {
+        while (*s == ' ') s++;
+        if (!*s) break;
+        p[n] = s;
+        while (*s && *s != ' ') s++;
+        l[n] = (int)(s - p[n]);
+        n++;
+    }
+    if (n < 3) {
+        kprint("Uso: convertir <cantidad> <de> <a>   (ej: convertir 5 km mi | convertir 30 C F)\n");
+        kprint("Sin datos abre el conversor. Símbolos: mm cm m km in ft yd mi | mg g kg t oz lb |\n");
+        kprint("  C F K | s min h d sem a | ml l m3 gal | km/h m/s mph kn | cm2 m2 ha km2 | bit B KB MB GB\n");
+        return;
+    }
+    char num[24];
+    int k = 0;
+    for (int i = 0; i < l[0] && k < 23; i++) num[k++] = p[0][i];
+    num[k] = '\0';
+    int c1, u1, c2, u2;
+    if (conv_buscar_simbolo(p[1], l[1], &c1, &u1) || conv_buscar_simbolo(p[2], l[2], &c2, &u2)) {
+        kprint("Unidad desconocida. Escribe 'convertir' sin datos para ver las unidades.\n");
+        return;
+    }
+    if (c1 != c2) { kprint("No se puede: esas unidades son de categorías distintas.\n"); return; }
+    int64_t v = 0, r = 0;
+    const char *err = 0;
+    if (conv_leer(num, &v, &err) != 0) { kprint(err ? err : "Cantidad no válida"); kprint("\n"); return; }
+    if (conv_calcular(c1, u1, u2, v, &r) != 0) { kprint("Resultado demasiado grande.\n"); return; }
+    char a[40], b[40];
+    conv_a_str(v, a, sizeof(a));
+    conv_a_str(r, b, sizeof(b));
+    kset_color(0x0F); kprint(a); kprint(" "); kprint(categorias[c1].u[u1].nombre);
+    kset_color(0x0A); kprint(" = "); kset_color(0x0F); kprint(b); kprint(" ");
+    kprint(categorias[c1].u[u2].nombre); kprint("\n");
+    kset_color(0x07);
+}
+
 /* ==================== SUBMENU DE APLICACIONES ==================== */
 void apps_menu(void) {
     int sel = 0;
-    static const char * const ops[6] = {
+    static const char * const ops[7] = {
         "1. Calculadora y Conversor (DEC / HEX / BIN)",
         "2. Calendario y Agenda de Tareas",
         "3. Temporizador Pomodoro y Cronómetro",
         "4. Administrador de Tareas (CPU, RAM y Disco)",
         "5. Base de Datos (notas, inventario y más)",
-        "6. Volver al Menú Principal"
+        "6. Conversor de Unidades (metros, libras, °C...)",
+        "7. Volver al Menú Principal"
     };
-    static const char * const descs[6] = {
+    static const char * const descs[7] = {
         "Operaciones con paréntesis, porcentajes, potencias y bases numéricas",
         "Consulta el mes actual y administra tus pendientes en /agenda.txt",
         "Estudia con bloques de 25 min, descansos o cronómetro en vivo",
         "Ve uso real de CPU, memoria RAM, disco y programas activos",
         "Tablas para guardar notas, inventarios o listas (Mejora 7)",
+        "Longitud, peso, temperatura, tiempo, volumen y más (Mejora 11)",
         "Regresa a la pantalla principal de ARGOS OS"
     };
 
@@ -1056,11 +1345,11 @@ void apps_menu(void) {
         kvga_barra_titulo("ARGOS - APLICACIONES Y MONITOR");
         kvga_limpiar_area(1, 23, kcol_fondo());
 
-        const int x0 = 9, y0 = 3, ancho = 62, alto = 16;
+        const int x0 = 9, y0 = 2, ancho = 62, alto = 17;
         kvga_dibujar_caja(x0, y0, ancho, alto, kcol_caja(), kcol_borde());
         kvga_texto_en(x0 + 18, y0 + 1, kcol_caja_tit(), "APLICACIONES DE ARGOS OS");
 
-        for (int i = 0; i < 6; i++) {
+        for (int i = 0; i < 7; i++) {
             int y = y0 + 3 + i * 2;
             uint8_t col = (i == sel) ? kcol_sel() : kcol_caja();
             char bg[59];
@@ -1074,14 +1363,14 @@ void apps_menu(void) {
         kvga_texto_en(6, 21, kcol_acento(), "Info: ");
         kvga_texto_en(12, 21, kcol_fondo(), descs[sel]);
 
-        barra_inf("Flechas Arr/Abj o teclas 1-6: Elegir herramienta | Enter: Abrir | ESC: Volver", 0);
+        barra_inf("Flechas Arr/Abj o teclas 1-7: Elegir herramienta | Enter: Abrir | ESC: Volver", 0);
         kset_cursor(x0 + 4, y0 + 3 + sel * 2);
 
         int k = teclado_getkey();
         if (k == KEY_ESC) break;
-        else if (k == KEY_UP) sel = (sel + 5) % 6;
-        else if (k == KEY_DOWN) sel = (sel + 1) % 6;
-        else if (k >= '1' && k <= '6') { sel = k - '1'; k = KEY_ENTER; }
+        else if (k == KEY_UP) sel = (sel + 6) % 7;
+        else if (k == KEY_DOWN) sel = (sel + 1) % 7;
+        else if (k >= '1' && k <= '7') { sel = k - '1'; k = KEY_ENTER; }
 
         if (k == KEY_ENTER) {
             if (sel == 0) apps_calculadora();
@@ -1089,6 +1378,7 @@ void apps_menu(void) {
             else if (sel == 2) apps_timer();
             else if (sel == 3) monitor_admin_tareas();
             else if (sel == 4) bd_pantalla();       /* Mejora 7 */
+            else if (sel == 5) apps_conversor();    /* Mejora 11 */
             else break;
         }
     }

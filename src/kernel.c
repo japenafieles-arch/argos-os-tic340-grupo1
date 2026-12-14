@@ -1026,7 +1026,7 @@ void kernel_imprimir_prompt(void) {
 static const char * const lista_comandos[] = {
     "2048", "agenda", "ahorcado", "apagar", "apps", "archivos", "autoguardado", "ayuda", "bd", "bloques",
     "buscar", "calc", "calculadora", "calendario", "cat", "cd", "chmod",
-    "clear", "clip", "cp", "cronometro", "culebrita", "date", "descargar", "descargas", "df", "dns",
+    "clear", "clip", "conversor", "convertir", "cp", "cronometro", "culebrita", "date", "descargar", "descargas", "df", "dns",
     "echo", "edit", "ejecutar", "find", "guardar", "help", "hora", "http",
     "inicio", "juegos", "kbd", "limpiar", "log", "logo", "logout", "ls",
     "mem", "menu", "mkdir", "monitor", "mv", "net", "ping", "pomodoro",
@@ -1590,6 +1590,7 @@ static void mostrar_ayuda(void) {
     ayuda_linea("run / echo / sleep", "Scripts .arg (run demo|<arch>), echo y pausa");
     ayuda_linea("cmd | filtro", "Tubería: buscar, contar, primeras, ultimas, ordenar, guardar");
     ayuda_linea("calc / agenda / timer", "Calculadora, calendario con tareas y Pomodoro");
+    ayuda_linea("convertir 5 km mi", "Conversor de unidades (sin datos abre la pantalla)");
     ayuda_linea("bd crear/insertar/buscar", "Mini base de datos con tablas (bd ayuda)");
     ayuda_linea("recordar <min> <txt>", "Aviso en segundo plano (recordar 30s ..., recordatorios)");
     ayuda_linea("descargar <dir>", "Cola de descargas de fondo (descargas [ver|sem|pausa])");
@@ -2041,6 +2042,7 @@ static void ejecutar_comando_simple(const char *linea_in) {
     else if (igual(cmd, "servidor")) servidor_web_cmd(arg);   /* Modulo 11 */
     else if (igual(cmd, "descargas")) descargas_cmd(arg);     /* Mejora 9 */
     else if (igual(cmd, "papelera")) cmd_papelera(arg);       /* Mejora 10 */
+    else if (igual(cmd, "convertir") || igual(cmd, "conversor")) apps_cmd_convertir(arg);   /* Mejora 11 */
     else if (igual(cmd, "restaurar")) {                       /* Mejora 10: atajo */
         char a2[80] = "restaurar ";
         int p = 10;

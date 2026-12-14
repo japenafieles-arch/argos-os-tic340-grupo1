@@ -368,11 +368,12 @@ static int popup_elegir_destino_mover(const char *origen, int en_raiz,
     }
 }
 
-/* ---------- Buscador Visual Interactivo (B) ---------- */
-static void ui_buscar_archivos(void) {
+/* ---------- Buscador Visual Interactivo (B) ----------
+ * Devuelve 1 si el usuario eligió una carpeta (queda como carpeta actual). */
+static int ui_buscar_archivos(void) {
     char patron[48] = "";
-    if (!popup_entrada("Buscar en mis Archivos y Carpetas", "Texto a buscar: ", patron, 44) || !patron[0]) {
-        return;
+    if (!popup_entrada("Buscar en mis Archivos y Carpetas", "Nombre o texto a buscar: ", patron, 44) || !patron[0]) {
+        return 0;
     }
 
     int total = fs_buscar_resultados(patron, find_hits, MAX_HITS_UI);
@@ -437,7 +438,7 @@ static void ui_buscar_archivos(void) {
             fs_find_hit_t *h = &find_hits[sel];
             if (h->tipo == NODO_DIR) {
                 fs_ir_a_dir(h->id);
-                break;
+                return 1;
             } else {
                 if (fs_ir_a_dir(h->padre) == 0) {
                     if (fs_get_rol() == ROL_INVITADO) visor_archivo_lectura(h->nombre);
@@ -447,6 +448,18 @@ static void ui_buscar_archivos(void) {
             }
         }
     }
+    return 0;
+}
+
+/* Mejora 11: el buscador a la vista en el menú principal (antes solo se
+ * llegaba con la tecla B dentro de Mis Archivos). Busca desde la raíz por
+ * nombre y por texto dentro de los archivos. Si se elige una carpeta, se
+ * abre en Mis Archivos. */
+void ui_buscador(void) {
+    int16_t antes = fs_dir_actual_id();
+    fs_ir_a_dir(-1);
+    if (ui_buscar_archivos() == 1) ui_explorador_archivos();
+    else fs_ir_a_dir(antes);
 }
 
 /* ---------- Mejora 10: Papelera de reciclaje ----------
