@@ -163,6 +163,23 @@ static int popup_entrada(const char *titulo, const char *etiqueta, char *buf, in
     }
 }
 
+/* Depuración: crear/abrir un archivo desde el Modo Fácil.
+ * Antes, si el nombre tenía espacios ("mi tarea.txt") o había otro
+ * problema, fs_edit() escribía el error en la consola y el menú lo tapaba
+ * al redibujarse: el usuario no veía nada. Ahora los espacios se cambian
+ * por '_' y, si aun así falla, el motivo se muestra en la barra inferior. */
+static void ui_editar_archivo_nuevo(char *nom, char *aviso, int aviso_max) {
+    int cambiados = 0;
+    for (int i = 0; nom[i]; i++) {
+        if (nom[i] == ' ' || nom[i] == '/') { nom[i] = '_'; cambiados = 1; }
+    }
+    if (fs_edit(nom) != 0) {
+        u_scpy(aviso, "No se pudo abrir: ese nombre es una carpeta o el archivo está protegido.", aviso_max);
+    } else if (cambiados) {
+        u_scpy(aviso, "Los espacios del nombre se cambiaron por '_'.", aviso_max);
+    }
+}
+
 static int popup_confirmar(const char *pregunta, const char *detalle) {
     int op = 0; /* 0 = No (seguro por defecto), 1 = Si */
     const int x0 = 13, y0 = 8, ancho = 54, alto = 9;
@@ -567,7 +584,7 @@ void ui_explorador_archivos(void) {
             } else {
                 char nom[33] = "";
                 if (popup_entrada("Crear nuevo archivo", "Nombre (ej. nota.txt): ", nom, 32) && nom[0]) {
-                    fs_edit(nom);
+                    ui_editar_archivo_nuevo(nom, aviso, sizeof(aviso));
                 }
             }
         } else if (k == 'c' || k == 'C' || k == 'k' || k == 'K') {
@@ -1391,12 +1408,12 @@ int ui_menu_principal(void) {
         "9. Cambiar Usuario / Apagar Equipo"
     };
     static const char * const descs[9] = {
-        "Busca artículos científicos y reproduce videos de YouTube en ASCII",
+        "Artículos científicos, páginas web, diccionario y YouTube",
         "Explora, renombra, copia, mueve y busca tus documentos",
         "Crea una nueva carpeta o empieza un archivo de texto",
         "Calculadora, agenda, Pomodoro y Administrador de Tareas",
-        "Diviértete con Snake, 2048 y Ahorcado con récords guardados",
-        "Guarda tus archivos y ajustes en el disco (hasta 4 KB/arch)",
+        "Diviértete con Snake, 2048 y Ahorcado (guarda récords)",
+        "Guarda tus archivos y ajustes en el disco (4 KB/archivo)",
         "Cambia teclado, zona horaria, tema visual o red",
         "Terminal completa para comandos técnicos de TIC340",
         "Cierra tu sesión, reinicia o apaga con seguridad"
@@ -1487,7 +1504,7 @@ int ui_menu_principal(void) {
                     if (tipo == 1) {
                         char nom[33] = "";
                         if (popup_entrada("Crear o Editar Archivo", "Nombre (ej. tarea.txt): ", nom, 32) && nom[0]) {
-                            fs_edit(nom);
+                            ui_editar_archivo_nuevo(nom, aviso, sizeof(aviso));
                         }
                     } else if (tipo == 2) {
                         char nom[33] = "";
