@@ -162,6 +162,10 @@ comentarios "Mejora N" para ubicarla.
 | 7. Mini base de datos (tablas, `crear`, `insertar`, `buscar`...) | 19 (SGBD, tablas, SQL) | basedatos.c, fs.c, apps.c, kernel.c | `bd ejemplo`, `bd buscar notas nota>7 ordenar nota desc`; Modo Fácil: Aplicaciones → 5 |
 | 8. Servidor web en segundo plano (proceso de fondo) | 13 (procesos, estados, PCB) | servidor_web.c, reloj.c, net.c, proc.c, ui.c | `servidor fondo`, `ps`, `servidor estado`, `servidor detener`; en la pantalla del servidor, tecla F |
 
+Las mejoras 6, 7 y 8 (archivos de 32 KB, base de datos y servidor en segundo
+plano) se explican con su código en [MEJORAS_FINALES.md](MEJORAS_FINALES.md);
+las capturas están en `capturas/`.
+
 ## Depuración antes de la entrega (14 dic 2026)
 
 Nueve arreglos (un commit por arreglo). Explicación con el código de cada
