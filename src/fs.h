@@ -107,6 +107,10 @@ int  fs_tiene_prefs_guardadas(void);
 void fs_obtener_prefs(uint8_t *kbd, int8_t *tz, uint8_t *tema);
 int  fs_guardar_prefs(uint8_t kbd, int8_t tz, uint8_t tema);
 
+/* Mejora 13: tutorial de bienvenida (un bit por usuario en el superbloque) */
+int  fs_tutorial_visto(int idx);
+void fs_marcar_tutorial_visto(int idx);
+
 /* Mejora 3: guardado con bit sucio y autoguardado */
 void fs_autoguardado_tick(void);
 void fs_cmd_autoguardado(const char *args);

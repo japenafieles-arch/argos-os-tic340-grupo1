@@ -26,6 +26,10 @@ typedef struct {
     uint32_t lba_fat;
     uint32_t lba_bloques;
     uint32_t checksum_bloques;
+    /* Mejora 13: un bit por usuario que ya vio el tutorial de bienvenida.
+     * Los discos v3 anteriores tienen aquí un 0 (el sector se llenaba con
+     * ceros), así que a cada usuario le aparece una vez. */
+    uint8_t  tutorial_visto;
 } superbloque_t;
 
 typedef struct {
@@ -49,6 +53,7 @@ static uint8_t  pref_kbd_mem = 0;
 static int8_t   pref_tz_mem = 0;
 static uint8_t  pref_tema_mem = 0;
 static int      prefs_cargadas = 0;
+static uint8_t  tutorial_mask_mem = 0;   /* Mejora 13 */
 /* =====================================================================
  * Mejora 3 (Clase 10: bit D "sucio" de la tabla de páginas / Clase 12:
  * sistemas de archivos).
@@ -617,6 +622,7 @@ static int fs_load(void) {
     int8_t  p_tz  = sb->pref_tz;
     uint8_t p_tem = sb->pref_tema;
     uint8_t p_val = sb->pref_validas;
+    uint8_t p_tut = es_v3 ? sb->tutorial_visto : 0;   /* Mejora 13 */
 
     uint8_t *dest = (uint8_t *)nodos;
     uint32_t total = sizeof(nodos);
@@ -670,6 +676,7 @@ static int fs_load(void) {
 
     checksum_disco = esperada;
     checksum_bloques_disco = esperada_bloques;
+    tutorial_mask_mem = p_tut;
     if (p_val == PREFS_MAGIC) {
         pref_kbd_mem = (p_kbd <= 2) ? p_kbd : 0;
         pref_tz_mem  = (p_tz >= -12 && p_tz <= 12) ? p_tz : 0;
@@ -1750,6 +1757,7 @@ static void llenar_superbloque_v3(uint32_t cksum, uint32_t cksum_bloques) {
     sb->lba_fat      = LBA_FAT;
     sb->lba_bloques  = LBA_BLOQUES;
     sb->checksum_bloques = cksum_bloques;
+    sb->tutorial_visto = tutorial_mask_mem;   /* Mejora 13 */
 }
 
 /* Mejora 6: escribe los sectores de la FAT (primer_bloque + fat) */
@@ -2717,6 +2725,23 @@ void fs_obtener_prefs(uint8_t *kbd, int8_t *tz, uint8_t *tema) {
     if (kbd) *kbd = pref_kbd_mem;
     if (tz) *tz = pref_tz_mem;
     if (tema) *tema = pref_tema_mem;
+}
+
+/* Mejora 13: ¿el usuario número idx (0..7) ya vio el tutorial? */
+int fs_tutorial_visto(int idx) {
+    if (idx < 0 || idx > 7) return 1;
+    return (tutorial_mask_mem >> idx) & 1u;
+}
+
+/* Enciende su bit y, si hay disco, escribe el superbloque al instante
+ * (igual que las preferencias: no toca los archivos). */
+void fs_marcar_tutorial_visto(int idx) {
+    if (idx < 0 || idx > 7) return;
+    tutorial_mask_mem |= (uint8_t)(1u << idx);
+    if (fs_disco_st == 0 && !fs_migrado_v1 && !fs_es_v2) {
+        llenar_superbloque_v3(checksum_disco, checksum_bloques_disco);
+        ata_write_sector(1u, sec_buf);
+    }
 }
 
 int fs_guardar_prefs(uint8_t kbd, int8_t tz, uint8_t tema) {

@@ -18,6 +18,7 @@
 #include "servidor_web.h"
 #include "basedatos.h"
 #include "descargas.h"
+#include "tutorial.h"
 
 #define VGA_ADDR 0xB8000
 #define COLS 80
@@ -1033,7 +1034,7 @@ static const char * const lista_comandos[] = {
     "papelera", "proc", "ps", "pwd", "reboot", "restaurar", "recordar", "recordatorios", "reiniciar", "rendimiento", "rma", "rme", "run",
     "save", "sched", "scholar", "servidor", "sh", "shutdown", "sleep", "snake", "stat",
     "suspend", "suspender", "sysinfo", "tareas", "teclado", "tema", "timer",
-    "top", "touch", "tree", "uptime", "users", "usuarios", "web", "whoami", "write",
+    "top", "touch", "tree", "tutorial", "uptime", "users", "usuarios", "web", "whoami", "write",
     "youtube", "yt"
 };
 #define NUM_COMANDOS ((int)(sizeof(lista_comandos) / sizeof(lista_comandos[0])))
@@ -1348,7 +1349,15 @@ static int pantalla_crear_usuario(void) {
     }
 }
 
+/* Mejora 13: después de cada inicio de sesión, si es la primera vez de
+ * ese usuario, se muestra el tutorial de bienvenida. */
+static void pantalla_login_real(void);
 static void pantalla_login(void) {
+    pantalla_login_real();
+    tutorial_si_primera_vez(usuario_activo, usuarios[usuario_activo].nombre_completo);
+}
+
+static void pantalla_login_real(void) {
     int sel = 0;
     int scroll = 0;
     int pidiendo_clave = 0;
@@ -1596,6 +1605,7 @@ static void mostrar_ayuda(void) {
     ayuda_linea("descargar <dir>", "Cola de descargas de fondo (descargas [ver|sem|pausa])");
     ayuda_linea("juegos / snake / 2048", "Juegos: Snake, 2048 y Ahorcado (ahorcado)");
     ayuda_linea("menu / archivos / salir", "Menú Fácil, Explorador, cerrar sesión o apagar");
+    ayuda_linea("tutorial", "Vuelve a mostrar el tutorial de bienvenida");
     kset_color(0x08);
     kprint("  Alias español: ayuda, buscar, guardar, hora, teclado, limpiar, reiniciar.\n");
     kset_color(0x07);
@@ -2042,6 +2052,7 @@ static void ejecutar_comando_simple(const char *linea_in) {
     else if (igual(cmd, "servidor")) servidor_web_cmd(arg);   /* Modulo 11 */
     else if (igual(cmd, "descargas")) descargas_cmd(arg);     /* Mejora 9 */
     else if (igual(cmd, "papelera")) cmd_papelera(arg);       /* Mejora 10 */
+    else if (igual(cmd, "tutorial")) { tutorial_mostrar(usuarios[usuario_activo].nombre_completo); kclear(); }   /* Mejora 13 */
     else if (igual(cmd, "convertir") || igual(cmd, "conversor")) apps_cmd_convertir(arg);   /* Mejora 11 */
     else if (igual(cmd, "restaurar")) {                       /* Mejora 10: atajo */
         char a2[80] = "restaurar ";

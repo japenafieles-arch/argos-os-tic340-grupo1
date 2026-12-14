@@ -22,6 +22,7 @@
 #include "navegador.h"
 #include "servidor_web.h"
 #include "descargas.h"
+#include "tutorial.h"
 
 #define COLS 80
 #define MAX_HITS_UI 32
@@ -868,8 +869,8 @@ static void ui_ajustes(void) {
         kvga_barra_titulo("ARGOS - AJUSTES DEL SISTEMA");
         kvga_limpiar_area(1, 23, kcol_fondo());
 
-        kvga_dibujar_caja(7, 3, 66, 17, kcol_caja(), kcol_borde());
-        kvga_texto_en(21, 4, kcol_caja_tit(), "AJUSTES RÁPIDOS DE ARGOS OS");
+        kvga_dibujar_caja(7, 2, 66, 18, kcol_caja(), kcol_borde());
+        kvga_texto_en(21, 3, kcol_caja_tit(), "AJUSTES RÁPIDOS DE ARGOS OS");
 
         char ip_txt[20];
         if (net_tiene_ip()) u_ip_str(net_mi_ip(), ip_txt);
@@ -887,25 +888,27 @@ static void ui_ajustes(void) {
             tz_txt[p++] = ' '; tz_txt[p++] = 'h'; tz_txt[p] = '\0';
         }
 
-        const char *items[6] = {
+        const char *items[7] = {
             "1. Cambiar idioma de teclado  ->",
             "2. Ajustar hora local (UTC)   ->",
             "3. Cambiar tema visual        ->",
             "4. Reconectar Internet (DHCP) ->",
             "5. Ver información del equipo ->",
-            "6. Volver al Menú Principal"
+            "6. Volver al Menú Principal",
+            "7. Ver el tutorial de bienvenida"
         };
-        const char *vals[6] = {
+        const char *vals[7] = {
             teclado_layout_nombre(),
             tz_txt,
             kernel_tema_nombre(),
             ip_txt,
             "RAM, CPU, Disco y Red",
+            "",
             ""
         };
 
-        for (int i = 0; i < 6; i++) {
-            int y = 7 + i * 2;
+        for (int i = 0; i < 7; i++) {
+            int y = 5 + i * 2;
             uint8_t col = (i == sel) ? kcol_sel() : kcol_caja();
             char bg[63];
             for (int c = 0; c < 62; c++) bg[c] = ' ';
@@ -923,18 +926,20 @@ static void ui_ajustes(void) {
             barra_inferior(aviso, 1);
             aviso[0] = '\0';
         } else {
-            barra_inferior("Arr/Abj o 1-6: Elegir | Enter: Cambiar ajuste | ESC: Volver al Menú", 0);
+            barra_inferior("Arr/Abj o 1-7: Elegir | Enter: Cambiar ajuste | ESC: Volver al Menú", 0);
         }
-        kset_cursor(10, 7 + sel * 2);
+        kset_cursor(10, 5 + sel * 2);
 
         int k = teclado_getkey();
         if (k == KEY_ESC) break;
-        else if (k == KEY_UP) sel = (sel + 5) % 6;
-        else if (k == KEY_DOWN) sel = (sel + 1) % 6;
-        else if (k >= '1' && k <= '6') { sel = k - '1'; k = KEY_ENTER; }
+        else if (k == KEY_UP) sel = (sel + 6) % 7;
+        else if (k == KEY_DOWN) sel = (sel + 1) % 7;
+        else if (k >= '1' && k <= '7') { sel = k - '1'; k = KEY_ENTER; }
 
         if (k == KEY_ENTER) {
-            if (sel == 0) {
+            if (sel == 6) {
+                tutorial_mostrar(kernel_usuario_nombre_completo());   /* Mejora 13 */
+            } else if (sel == 0) {
                 int nl = (teclado_get_layout() + 1) % 3;
                 teclado_set_layout(nl);
                 kernel_guardar_prefs();
