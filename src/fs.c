@@ -236,6 +236,76 @@ static int fs_cargar_v1_migrado(uint32_t esperada) {
     return 0;
 }
 
+/* =====================================================================
+ * Depuración: revisión de la tabla de nodos al cargarla del disco
+ * (Clase 12: consistencia del sistema de archivos, como un "fsck").
+ *
+ * Si el equipo se apaga a mitad de un guardado, el disco puede quedar
+ * con parte de los nodos nuevos y parte de los viejos. Antes eso se
+ * detectaba por la suma de control y se borraba TODO. Ahora se revisa
+ * cada nodo y se corrige lo que podría colgar o romper el sistema:
+ *   - tipo desconocido            -> nodo libre
+ *   - nombre vacío o sin '\0'      -> nodo libre / se corta el nombre
+ *   - datos sin '\0' o tam erróneo -> se corta y se recalcula tam
+ *   - padre inexistente o ciclo   -> el elemento pasa a la raíz
+ * Devuelve cuántos nodos tuvo que corregir.
+ * ===================================================================== */
+static int fs_nodos_reparados = 0;
+
+static int fs_sanear_nodos(void) {
+    int corregidos = 0;
+    for (int i = 0; i < MAX_NODOS; i++) {
+        nodo_t *n = &nodos[i];
+        if (n->tipo == NODO_LIBRE) continue;
+        int malo = 0;
+        if (n->tipo != NODO_ARCH && n->tipo != NODO_DIR) {
+            n->tipo = NODO_LIBRE;
+            n->padre = -1;
+            corregidos++;
+            continue;
+        }
+        if (n->nombre[MAX_NOMBRE - 1] != '\0') { n->nombre[MAX_NOMBRE - 1] = '\0'; malo = 1; }
+        if (n->nombre[0] == '\0') {
+            n->tipo = NODO_LIBRE;
+            n->padre = -1;
+            corregidos++;
+            continue;
+        }
+        if (n->tipo == NODO_ARCH) {
+            if (n->datos[MAX_DATOS - 1] != '\0') { n->datos[MAX_DATOS - 1] = '\0'; malo = 1; }
+            uint32_t largo = (uint32_t)slen(n->datos);
+            if (n->tam != largo) { n->tam = largo; malo = 1; }
+        } else if (n->tam != 0) {
+            n->tam = 0;
+            malo = 1;
+        }
+        if (malo) corregidos++;
+    }
+    /* Segunda pasada: padres válidos y sin ciclos (a -> b -> a). */
+    for (int i = 0; i < MAX_NODOS; i++) {
+        if (nodos[i].tipo == NODO_LIBRE) continue;
+        int16_t p = nodos[i].padre;
+        int ok = 1;
+        int pasos = 0;
+        while (p != -1) {
+            if (p < -1 || p >= MAX_NODOS || nodos[p].tipo != NODO_DIR || p == i || ++pasos > MAX_NODOS) {
+                ok = 0;
+                break;
+            }
+            p = nodos[p].padre;
+        }
+        if (!ok) {
+            nodos[i].padre = -1;
+            corregidos++;
+        }
+    }
+    return corregidos;
+}
+
+int fs_nodos_reparados_al_cargar(void) {
+    return fs_nodos_reparados;
+}
+
 static int fs_load(void) {
     fs_migrado_v1 = 0;
     prefs_cargadas = 0;
@@ -273,7 +343,20 @@ static int fs_load(void) {
             dest[offset + b] = sec_buf[b];
         }
     }
-    if (calc_checksum() != esperada) return -1;
+    int suma_ok = (calc_checksum() == esperada);
+    int reparados = fs_sanear_nodos();
+    if (!suma_ok) {
+        /* Antes: cualquier diferencia en la suma de control borraba TODOS
+         * los archivos. Ahora se conservan los nodos (ya revisados por
+         * fs_sanear_nodos) y se avisa. El siguiente guardado reescribe
+         * la tabla completa y el disco vuelve a quedar consistente. */
+        fs_nodos_reparados = reparados;
+        return -3;
+    }
+    if (reparados > 0) {
+        fs_nodos_reparados = reparados;
+        return -3;
+    }
 
     checksum_disco = esperada;
     if (p_val == PREFS_MAGIC) {
@@ -292,11 +375,12 @@ int fs_init(void) {
         nodos[i].tam = 0;
         nodos[i].permisos = 0;
     }
+    fs_nodos_reparados = 0;
     int r = fs_load();
     fs_disco_st = r;
-    fs_dirty = fs_migrado_v1 ? 1 : 0;
+    fs_dirty = (fs_migrado_v1 || r == -3) ? 1 : 0;
     for (int i = 0; i < MAX_NODOS; i++) nodo_sucio[i] = 0;   /* Mejora 3 */
-    if (r != 0) {
+    if (r != 0 && r != -3) {
         for (int i = 0; i < MAX_NODOS; i++) nodos[i].tipo = NODO_LIBRE;
     }
     return r;

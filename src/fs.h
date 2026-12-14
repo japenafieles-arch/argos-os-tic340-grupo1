@@ -71,6 +71,7 @@ void fs_pwd(void);
 int fs_hay_cambios(void);
 int fs_estado_disco(void);
 int fs_fue_migrado_v1(void);
+int fs_nodos_reparados_al_cargar(void);   /* Depuración: nodos corregidos al arrancar */
 void fs_contar_nodos(int *usados, int *archivos, int *dirs, uint32_t *bytes);
 int fs_listar_candidatos(const char *prefijo, int solo_dirs, int solo_archs, const char *out[], int max_out);
 

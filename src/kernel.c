@@ -1572,6 +1572,19 @@ static void mostrar_bienvenida(int estado_fs) {
         kprint("Sistema de archivos TIC340FS cargado desde el disco ATA.\n");
     } else if (estado_fs == -2) {
         kprint("No se detectó disco ATA (IDE primario maestro): archivos solo en RAM.\n");
+    } else if (estado_fs == -3) {
+        /* Depuración: disco dañado (p. ej. apagado a mitad de un guardado) */
+        kset_color(0x0E);
+        kprint("Aviso: el disco tenía datos incompletos (¿se apagó mientras guardaba?).\n");
+        kprint("Se recuperaron los archivos que se pudieron leer");
+        if (fs_nodos_reparados_al_cargar() > 0) {
+            kprint(" (");
+            kprint_dec((uint32_t)fs_nodos_reparados_al_cargar());
+            kprint(" elemento(s) corregido(s))");
+        }
+        kprint(".\n");
+        kprint("Revisa tus archivos y usa 'guardar' para reparar el disco.\n");
+        kset_color(0x07);
     } else {
         kprint("Disco sin formato previo. Usa 'save' para guardar en disco.\n");
     }
@@ -2010,7 +2023,8 @@ void kernel_main(uint32_t magic, uint32_t mbi_dir) {
     net_init();
     scholar_init();
     audit_registrar(LOG_INFO, "sistema", "ARRANQUE",
-                    estado_fs == 0 ? "Kernel listo + TIC340FS ATA" : "Kernel listo (FS en RAM)");
+                    estado_fs == 0 ? "Kernel listo + TIC340FS ATA" :
+                    (estado_fs == -3 ? "TIC340FS recuperado tras daños" : "Kernel listo (FS en RAM)"));
 
     pantalla_login();
     ejecutar_menu_interactivo();
