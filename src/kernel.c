@@ -1346,6 +1346,21 @@ static void pantalla_login(void) {
     char aviso_msg[56] = "";
     int aviso_es_ok = 0;
 
+    /* Depuración: al cerrar sesión se guardan los cambios pendientes.
+     * Antes, si el administrador cambiaba a Invitado, sus cambios se
+     * quedaban solo en RAM (el Invitado no puede guardar y el autoguardado
+     * no corre en su sesión): al apagar la VM se perdían. */
+    static int primera_vez = 1;
+    if (!primera_vez && fs_hay_cambios() && fs_estado_disco() != -2 &&
+        usuarios[usuario_activo].rol != ROL_INVITADO) {
+        const char *err = 0;
+        if (fs_save_silencioso(&err) == 0) {
+            k_scpy(aviso_msg, "Cambios de la sesión anterior guardados.", sizeof(aviso_msg));
+            aviso_es_ok = 1;
+        }
+    }
+    primera_vez = 0;
+
     while (1) {
         int total_items = num_usuarios + 1; /* usuarios + "+ Crear nuevo usuario" */
         if (sel >= total_items) sel = total_items - 1;
