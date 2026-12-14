@@ -125,4 +125,10 @@ int  fs_leer_nodo(int16_t id, uint32_t desde, char *out, int max);   /* bytes le
 int  fs_bloques_libres(void);
 void fs_cmd_bloques(const char *nombre);                             /* comando: bloques <archivo> */
 
+/* Mejora 7: base de datos (tablas en la carpeta /bd) */
+int16_t fs_dir_raiz(const char *nombre, int crear, const char **err_out);
+int  fs_leer_en_dir(int16_t dir, const char *nombre, char *out, int max_len);
+int  fs_guardar_en_dir(int16_t dir, const char *nombre, const char *texto, const char **err_out);
+int  fs_borrar_en_dir(int16_t dir, const char *nombre, const char **err_out);
+
 #endif

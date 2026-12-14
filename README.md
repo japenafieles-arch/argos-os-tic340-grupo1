@@ -156,6 +156,7 @@ comentarios "Mejora N" para ubicarla.
 | 4. Recordatorios en segundo plano con la IRQ0 | 13 y 14 (procesos, timer) | recordatorio.c, proc.c, reloj.c | `recordar 30s Hola` y `ps` |
 | 5. Tubería `\|` en la consola | 17 (pipes) | tuberia.c, kernel.c | `ls \| buscar txt \| contar` |
 | 6. Archivos de hasta 32 KB con bloques encadenados (FAT) | 12 (archivos: FAT vs inodo) | fs.c, fs.h, servidor_web.c, tuberia.c | `ayuda \| agregar a.txt` (varias veces), `stat a.txt`, `bloques a.txt` |
+| 7. Mini base de datos (tablas, `crear`, `insertar`, `buscar`...) | 19 (SGBD, tablas, SQL) | basedatos.c, fs.c, apps.c, kernel.c | `bd ejemplo`, `bd buscar notas nota>7 ordenar nota desc`; Modo Fácil: Aplicaciones → 5 |
 
 ## Depuración antes de la entrega (14 dic 2026)
 

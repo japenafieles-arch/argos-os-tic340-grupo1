@@ -2633,3 +2633,104 @@ int16_t fs_padre_de_nodo(int16_t id) {
 
 /* Carpeta en la que está parado el usuario (-1 = raíz) */
 int16_t fs_dir_actual_id(void) { return dir_actual; }
+
+/* ==================== Mejora 7: acceso para la base de datos ====================
+ * La mini base de datos (basedatos.c) guarda cada tabla como un archivo de
+ * texto dentro de la carpeta /bd. Estas funciones trabajan en una carpeta
+ * dada, sin cambiar la carpeta actual del usuario. */
+
+/* Devuelve el id de la carpeta /<nombre> (la crea si crear = 1), o -1. */
+int16_t fs_dir_raiz(const char *nombre, int crear, const char **err_out) {
+    int i = buscar(nombre, -1);
+    if (i != -1) {
+        if (nodos[i].tipo != NODO_DIR) {
+            if (err_out) *err_out = "Hay un archivo con ese nombre en la raíz";
+            return -1;
+        }
+        return (int16_t)i;
+    }
+    if (!crear) return -1;
+    if (rol_actual == ROL_INVITADO) {
+        if (err_out) *err_out = "Modo Invitado: solo tienes permiso de lectura";
+        return -1;
+    }
+    i = nodo_libre();
+    if (i == -1) {
+        if (err_out) *err_out = "Sin nodos libres en TIC340FS (128/128)";
+        return -1;
+    }
+    nodos[i].tipo = NODO_DIR;
+    nodos[i].padre = -1;
+    nodos[i].tam = 0;
+    nodos[i].permisos = 0755;
+    scpy(nodos[i].nombre, nombre, MAX_NOMBRE);
+    marcar_sucio(i);
+    return (int16_t)i;
+}
+
+/* Lee el archivo 'nombre' de la carpeta 'dir'. Devuelve bytes o -1. */
+int fs_leer_en_dir(int16_t dir, const char *nombre, char *out, int max_len) {
+    int i = buscar(nombre, dir);
+    if (i == -1 || nodos[i].tipo != NODO_ARCH) return -1;
+    if (!(nodos[i].permisos & PERM_R)) return -2;
+    return leer_todo(i, out, max_len);
+}
+
+/* Crea o reemplaza el archivo 'nombre' en la carpeta 'dir' de una sola vez */
+int fs_guardar_en_dir(int16_t dir, const char *nombre, const char *texto, const char **err_out) {
+    if (rol_actual == ROL_INVITADO) {
+        if (err_out) *err_out = "Modo Invitado: solo tienes permiso de lectura";
+        return -1;
+    }
+    if (!validar_nombre_sil(nombre, err_out)) return -1;
+    if (dir != -1 && !(nodos[dir].permisos & PERM_W)) {
+        if (err_out) *err_out = "La carpeta no permite escritura";
+        return -1;
+    }
+    int idx = buscar(nombre, dir);
+    int nuevo = 0;
+    if (idx != -1) {
+        if (nodos[idx].tipo != NODO_ARCH) {
+            if (err_out) *err_out = "Ya existe una carpeta con ese nombre";
+            return -1;
+        }
+        if (!(nodos[idx].permisos & PERM_W)) {
+            if (err_out) *err_out = "Archivo protegido sin permiso de escritura";
+            return -1;
+        }
+    } else {
+        idx = nodo_libre();
+        if (idx == -1) {
+            if (err_out) *err_out = "Sin nodos libres en TIC340FS (128/128)";
+            return -1;
+        }
+        nodos[idx].tipo = NODO_ARCH;
+        nodos[idx].padre = dir;
+        nodos[idx].permisos = 0644;
+        scpy(nodos[idx].nombre, nombre, MAX_NOMBRE);
+        nodos[idx].tam = 0;
+        nodos[idx].datos[0] = '\0';
+        nuevo = 1;
+    }
+    return poner_texto(idx, nuevo, texto, err_out);
+}
+
+/* Borra el archivo 'nombre' de la carpeta 'dir' (solo Administrador) */
+int fs_borrar_en_dir(int16_t dir, const char *nombre, const char **err_out) {
+    if (rol_actual != ROL_ADMIN) {
+        if (err_out) *err_out = "Solo el Administrador puede borrar tablas";
+        return -1;
+    }
+    int i = buscar(nombre, dir);
+    if (i == -1 || nodos[i].tipo != NODO_ARCH) {
+        if (err_out) *err_out = "No existe";
+        return -1;
+    }
+    if (!(nodos[i].permisos & PERM_W)) {
+        if (err_out) *err_out = "Archivo protegido sin permiso de escritura";
+        return -1;
+    }
+    liberar_nodo(i);
+    audit_registrar(LOG_WARN, kernel_usuario_corto(), "ELIM_ARCH", nombre);
+    return 0;
+}

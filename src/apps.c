@@ -14,6 +14,7 @@
 #include "reloj.h"
 #include "audit.h"
 #include "monitor.h"
+#include "basedatos.h"
 
 #define COLS 80
 #define CALC_SCALE 10000LL
@@ -1034,18 +1035,20 @@ void apps_timer(void) {
 /* ==================== SUBMENU DE APLICACIONES ==================== */
 void apps_menu(void) {
     int sel = 0;
-    static const char * const ops[5] = {
+    static const char * const ops[6] = {
         "1. Calculadora y Conversor (DEC / HEX / BIN)",
         "2. Calendario y Agenda de Tareas",
         "3. Temporizador Pomodoro y Cronómetro",
         "4. Administrador de Tareas (CPU, RAM y Disco)",
-        "5. Volver al Menú Principal"
+        "5. Base de Datos (notas, inventario y más)",
+        "6. Volver al Menú Principal"
     };
-    static const char * const descs[5] = {
+    static const char * const descs[6] = {
         "Operaciones con paréntesis, porcentajes, potencias y bases numéricas",
         "Consulta el mes actual y administra tus pendientes en /agenda.txt",
         "Estudia con bloques de 25 min, descansos o cronómetro en vivo",
         "Ve uso real de CPU, memoria RAM, disco y programas activos",
+        "Tablas para guardar notas, inventarios o listas (Mejora 7)",
         "Regresa a la pantalla principal de ARGOS OS"
     };
 
@@ -1053,11 +1056,11 @@ void apps_menu(void) {
         kvga_barra_titulo("ARGOS - APLICACIONES Y MONITOR");
         kvga_limpiar_area(1, 23, kcol_fondo());
 
-        const int x0 = 9, y0 = 4, ancho = 62, alto = 15;
+        const int x0 = 9, y0 = 3, ancho = 62, alto = 16;
         kvga_dibujar_caja(x0, y0, ancho, alto, kcol_caja(), kcol_borde());
         kvga_texto_en(x0 + 18, y0 + 1, kcol_caja_tit(), "APLICACIONES DE ARGOS OS");
 
-        for (int i = 0; i < 5; i++) {
+        for (int i = 0; i < 6; i++) {
             int y = y0 + 3 + i * 2;
             uint8_t col = (i == sel) ? kcol_sel() : kcol_caja();
             char bg[59];
@@ -1068,23 +1071,24 @@ void apps_menu(void) {
             kvga_texto_en(x0 + 6, y, col, ops[i]);
         }
 
-        kvga_texto_en(6, 20, kcol_acento(), "Info: ");
-        kvga_texto_en(12, 20, kcol_fondo(), descs[sel]);
+        kvga_texto_en(6, 21, kcol_acento(), "Info: ");
+        kvga_texto_en(12, 21, kcol_fondo(), descs[sel]);
 
-        barra_inf("Flechas Arr/Abj o teclas 1-5: Elegir herramienta | Enter: Abrir | ESC: Volver", 0);
+        barra_inf("Flechas Arr/Abj o teclas 1-6: Elegir herramienta | Enter: Abrir | ESC: Volver", 0);
         kset_cursor(x0 + 4, y0 + 3 + sel * 2);
 
         int k = teclado_getkey();
         if (k == KEY_ESC) break;
-        else if (k == KEY_UP) sel = (sel + 4) % 5;
-        else if (k == KEY_DOWN) sel = (sel + 1) % 5;
-        else if (k >= '1' && k <= '5') { sel = k - '1'; k = KEY_ENTER; }
+        else if (k == KEY_UP) sel = (sel + 5) % 6;
+        else if (k == KEY_DOWN) sel = (sel + 1) % 6;
+        else if (k >= '1' && k <= '6') { sel = k - '1'; k = KEY_ENTER; }
 
         if (k == KEY_ENTER) {
             if (sel == 0) apps_calculadora();
             else if (sel == 1) apps_agenda();
             else if (sel == 2) apps_timer();
             else if (sel == 3) monitor_admin_tareas();
+            else if (sel == 4) bd_pantalla();       /* Mejora 7 */
             else break;
         }
     }

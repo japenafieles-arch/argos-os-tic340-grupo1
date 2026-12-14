@@ -16,6 +16,7 @@
 #include "youtube.h"
 #include "navegador.h"
 #include "servidor_web.h"
+#include "basedatos.h"
 
 #define VGA_ADDR 0xB8000
 #define COLS 80
@@ -1014,7 +1015,7 @@ void kernel_imprimir_prompt(void) {
 
 /* ==================== AUTOCOMPLETADO CON TAB ==================== */
 static const char * const lista_comandos[] = {
-    "2048", "agenda", "ahorcado", "apagar", "apps", "archivos", "autoguardado", "ayuda", "bloques",
+    "2048", "agenda", "ahorcado", "apagar", "apps", "archivos", "autoguardado", "ayuda", "bd", "bloques",
     "buscar", "calc", "calculadora", "calendario", "cat", "cd", "chmod",
     "clear", "clip", "cp", "cronometro", "culebrita", "date", "df", "dns",
     "echo", "edit", "ejecutar", "find", "guardar", "help", "hora", "http",
@@ -1579,6 +1580,7 @@ static void mostrar_ayuda(void) {
     ayuda_linea("run / echo / sleep", "Scripts .arg (run demo|<arch>), echo y pausa");
     ayuda_linea("cmd | filtro", "Tubería: buscar, contar, primeras, ultimas, ordenar, guardar");
     ayuda_linea("calc / agenda / timer", "Calculadora, calendario con tareas y Pomodoro");
+    ayuda_linea("bd crear/insertar/buscar", "Mini base de datos con tablas (bd ayuda)");
     ayuda_linea("recordar <min> <txt>", "Aviso en segundo plano (recordar 30s ..., recordatorios)");
     ayuda_linea("juegos / snake / 2048", "Juegos: Snake, 2048 y Ahorcado (ahorcado)");
     ayuda_linea("menu / archivos / salir", "Menú Fácil, Explorador, cerrar sesión o apagar");
@@ -1986,6 +1988,7 @@ static void ejecutar_comando_simple(const char *linea_in) {
     else if (igual(cmd, "yt") || igual(cmd, "youtube")) youtube_cmd(arg);
     else if (igual(cmd, "web") || igual(cmd, "navegador")) navegador_cmd(arg);   /* Modulo 10 */
     else if (igual(cmd, "servidor")) servidor_web_cmd(arg);   /* Modulo 11 */
+    else if (igual(cmd, "bd")) bd_cmd(arg);                   /* Mejora 7 */
     else if (igual(cmd, "kbd") || igual(cmd, "teclado")) teclado_cmd_kbd(arg);
     else if (igual(cmd, "tema")) cmd_tema(arg);
     else if (igual(cmd, "clip")) cmd_clip(arg);
