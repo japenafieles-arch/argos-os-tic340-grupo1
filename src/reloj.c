@@ -374,8 +374,8 @@ void reloj_cmd_uptime(void) {
 
     kset_color(0x0B); kprint("Temporizador PIT: ");
     kset_color(0x07);
-    kprint_dec(PIT_HZ); kprint(" Hz (10 ms/tic) | ");
-    kprint("Vector IDT 32 (IRQ0) | Tics atendidos: ");
+    kprint_dec(PIT_HZ); kprint(" Hz (10 ms/tic) | Vector IDT 32 (IRQ0)\n");
+    kset_color(0x0B); kprint("Tics atendidos  : ");
     kset_color(0x0A);
     kprint_dec(pit_ticks);
     kset_color(0x07);

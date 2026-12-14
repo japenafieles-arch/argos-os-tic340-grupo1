@@ -10,10 +10,15 @@
 .long FLAGS
 .long CHECKSUM
 
+# Depuración: pila del kernel de 32 KB (antes 16 KB).
+# Medido con gcc -fstack-usage: la cadena más profunda (menú -> Google
+# Académico -> HTTP -> TCP -> red) usa unos 9 KB, más lo que apilan las
+# interrupciones. Con 16 KB quedaba poco margen y un desbordamiento de
+# pila no avisa: pisa en silencio las variables que están debajo.
 .section .bss
 .align 16
 stack_bottom:
-.skip 16384
+.skip 32768
 stack_top:
 
 .section .text
