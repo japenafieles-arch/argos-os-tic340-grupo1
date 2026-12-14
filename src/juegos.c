@@ -799,10 +799,10 @@ void juegos_menu(void) {
     char aviso[76] = "";
 
     static const char * const descs[5] = {
-        "Clásica culebrita a color en tiempo real con fruta bonus y 3 velocidades",
+        "Culebrita a color en tiempo real, con fruta bonus y 3 velocidades",
         "Desliza y suma potencias de 2 en un tablero 4x4 hasta alcanzar 2048",
-        "Adivina términos de Sistemas Operativos, Informática y Cultura General",
-        "Guarda tus récords (/records.txt) de forma permanente en el disco ATA",
+        "Adivina términos de Sistemas Operativos, Informática y Cultura",
+        "Guarda tus récords (/records.txt) para siempre en el disco ATA",
         "Regresa a la pantalla principal de ARGOS OS"
     };
 

@@ -310,7 +310,7 @@ int teclado_get_layout(void) {
 const char *teclado_layout_nombre(void) {
     if (layout_actual == KBD_ES) return "es (Español España)";
     if (layout_actual == KBD_US) return "us (Inglés US)";
-    return "latam (Español Latinoamérica)";
+    return "latam (Latinoamérica)";
 }
 
 static uint8_t traducir_altgr(uint8_t sc, int shift) {

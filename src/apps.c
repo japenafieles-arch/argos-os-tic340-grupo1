@@ -755,7 +755,7 @@ void apps_agenda(void) {
 
         if (num_tareas == 0) {
             kvga_texto_en(41, 10, kcol_tenue(), "(No tienes tareas anotadas)");
-            kvga_texto_en(39, 12, kcol_fondo(), "Pulsa N para agregar tu primera tarea.");
+            kvga_texto_en(37, 12, kcol_fondo(), "Pulsa N para agregar tu primera tarea.");
         } else {
             for (int i = 0; i < num_tareas && i < MAX_TAREAS; i++) {
                 int y = 5 + i;

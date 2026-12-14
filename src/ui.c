@@ -759,7 +759,7 @@ static void ui_ajustes(void) {
         }
 
         kvga_texto_en(9, 21, kcol_tenue(),
-            "Teclado, hora y tema se guardan automáticamente para próximos reinicios.");
+            "Teclado, hora y tema se guardan solos para los próximos reinicios.");
 
         if (aviso[0]) {
             barra_inferior(aviso, 1);
