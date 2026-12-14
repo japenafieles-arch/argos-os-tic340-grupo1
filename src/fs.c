@@ -556,7 +556,6 @@ int fs_copiar_a_clip(const char *nombre) {
 int fs_edit(const char *nombre) {
     if (!puede_escribir_rol()) return -1;
     int recien_creado = 0;
-    int dirty_antes = fs_dirty;
     int i = buscar(nombre, dir_actual);
     if (i == -1) {
         i = fs_touch(nombre);
@@ -744,9 +743,15 @@ int fs_edit(const char *nombre) {
         kprint(" bytes). Se guardará solo en disco (autoguardado).\n");
     } else {
         if (recien_creado) {
+            /* Corrección (depuración): el nodo se marca como sucio.
+             * Antes se restauraba fs_dirty sin marcar el nodo. Si mientras
+             * se editaba había saltado el autoguardado, el disco ya tenía
+             * este archivo y nunca se borraba de allí: la suma de control
+             * del superbloque dejaba de coincidir y en el siguiente
+             * arranque se perdían TODOS los archivos. */
             nodos[i].tipo = NODO_LIBRE;
             nodos[i].padre = -1;
-            fs_dirty = dirty_antes;
+            marcar_sucio(i);
         }
         kprint("Cambios descartados en '");
         kprint(nombre);
