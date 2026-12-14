@@ -35,5 +35,6 @@ int      proc_obtener_snapshot(pcb_t *out, int max_out);
 int  proc_fondo_crear(const char *nombre);
 void proc_fondo_estado(int slot, uint8_t estado);
 void proc_fondo_liberar(int slot);
+void proc_fondo_sumar_tics(int slot, uint32_t tics);   /* Mejora 8 */
 
 #endif

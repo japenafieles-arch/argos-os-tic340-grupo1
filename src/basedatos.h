@@ -8,5 +8,6 @@
 
 void bd_cmd(const char *args);     /* comando "bd" de la consola */
 void bd_pantalla(void);            /* pantalla del Modo Fácil */
+int  bd_a_html(const char *archivo, char *out, int max);   /* Mejora 8: tabla -> página web */
 
 #endif

@@ -25,6 +25,7 @@ void reloj_cmd_uptime(void);
 void reloj_set_tz(int tz);
 int  reloj_get_tz(void);
 void     reloj_hlt(void);
+void     reloj_set_tarea_ociosa(void (*f)(void));   /* Mejora 8 */
 uint32_t reloj_tics_idle(void);
 uint32_t reloj_tics_busy(void);
 uint8_t  reloj_cpu_pct(void);

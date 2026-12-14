@@ -28,9 +28,15 @@
  *   4. Pantalla: muestra la dirección que hay que abrir en Windows y la lista
  *      de peticiones atendidas. ESC apaga el servidor.
  *
- * ArgosOS es monotarea: el servidor trabaja mientras su pantalla está
- * abierta (como un programa en primer plano). Su bucle revisa la tarjeta de
- * red, atiende las conexiones y lee el teclado.
+ * Mejora 8 (Clase 13: procesos y concurrencia): el servidor ya no necesita
+ * su pantalla abierta. Con la tecla F (o "servidor fondo") queda como un
+ * PROCESO EN SEGUNDO PLANO (como nginx o un "demonio" de Linux): aparece en
+ * "ps" con su PID y su estado, y atiende al navegador mientras el usuario
+ * sigue usando ArgosOS. ArgosOS tiene una sola CPU y no reparte el tiempo
+ * con el reloj, así que se usa multitarea COOPERATIVA (planificación no
+ * apropiativa, Clase 14): cada vez que el
+ * programa de primer plano espera (una tecla, un tic), reloj_hlt() le da un
+ * turno al servidor antes de dormir la CPU. Ver tarea_fondo().
  */
 #include <stdint.h>
 #include "servidor_web.h"
@@ -39,6 +45,8 @@
 #include "reloj.h"
 #include "teclado.h"
 #include "audit.h"
+#include "proc.h"
+#include "basedatos.h"
 
 extern void kprint(const char *s);
 extern void kprint_dec(uint32_t v);
@@ -114,6 +122,11 @@ typedef struct {
 
 static conexion_t conex[MAX_CONEX];
 static int        servidor_activo = 0;
+/* Mejora 8: proceso en segundo plano */
+static int        en_servidor = 0;      /* 1 = el código del servidor ya está corriendo */
+static int        slot_pcb = -1;        /* su lugar en la tabla de procesos (ps) */
+static uint32_t   turnos_con_trabajo = 0;
+static uint32_t   pid_servidor = 0;
 
 /* ---------- Registro de peticiones (para la pantalla) ---------- */
 #define REG_MAX 9
@@ -780,6 +793,18 @@ static void armar_respuesta(conexion_t *c) {
                 w_cpy(nombre, ult, sizeof(nombre));
                 if (!nombre[0]) w_cpy(nombre, "index.html", sizeof(nombre));
                 mime = tipo_mime(nombre);
+                /* Mejoras 7 + 8: una tabla de /bd se muestra como tabla HTML */
+                if (termina_en(nombre, ".tabla") && fs_padre_de_nodo(id) == fs_dir_raiz("bd", 0, 0)) {
+                    static char html[RESP_MAX];
+                    int nh = bd_a_html(nombre, html, RESP_MAX - 600);
+                    if (nh > 0) {
+                        cuerpo_len = vga_a_utf8(html, nh, cuerpo, RESP_MAX - 512);
+                        mime = "text/html; charset=utf-8";
+                        empaquetar(c, 200, mime, cuerpo, cuerpo_len, head);
+                        anotar(metodo, ruta, 200, head ? 0u : (uint32_t)cuerpo_len);
+                        return;
+                    }
+                }
                 /* Mejora 6: solo la cabecera va al búfer; el archivo se
                  * envía leyéndolo de TIC340FS por partes. */
                 uint32_t largo = utf8_de_archivo(id, tam, 0, 0, 0);
@@ -1023,7 +1048,7 @@ static void dibujar(const char *aviso) {
     }
 
     if (aviso && aviso[0]) barra_abajo(aviso, 1);
-    else barra_abajo("ESC: Apagar servidor | N: Crear página de ejemplo | E: Editar un archivo", 0);
+    else barra_abajo("ESC: Apagar | F: Seguir en segundo plano | N: Página de ejemplo | E: Editar", 0);
     cambios = 0;
 }
 
@@ -1066,10 +1091,76 @@ static const char *editar_por_ruta(const char *ruta) {
                   : "No se pudo abrir ese archivo (¿Modo Invitado o sin permiso w?).";
 }
 
+/* ======================================================================
+ *  Mejora 8: el servidor como proceso en segundo plano
+ * ====================================================================== */
+
+/* El turno del servidor. Lo llama reloj_hlt() cada vez que la CPU va a
+ * quedar ociosa (como mucho 100 veces por segundo). Es corto: revisa la
+ * tarjeta de red, responde lo que haya y devuelve el control. */
+static void tarea_fondo(void) {
+    if (!servidor_activo || en_servidor || net_ocupada()) return;
+    en_servidor = 1;
+    uint32_t paquetes = net_paquetes_recibidos();
+    uint32_t t0 = reloj_ticks();
+    net_procesar_paquetes();          /* llegan segmentos -> servidor_web_rx() */
+    servidor_tick();                  /* reenvíos y limpieza */
+    if (slot_pcb >= 0 && (net_paquetes_recibidos() != paquetes || conexiones_abiertas() > 0)) {
+        /* Hubo trabajo. Como en la Clase 13: llegó el dato (paquete) ->
+         * Bloqueado -> Listo -> Ejecución, y al terminar el turno vuelve a
+         * Bloqueado (esperando el siguiente paquete). Se anota en su PCB. */
+        proc_fondo_estado(slot_pcb, PROC_LISTO);
+        proc_fondo_estado(slot_pcb, PROC_EJEC);
+        proc_fondo_sumar_tics(slot_pcb, (reloj_ticks() - t0) + 1u);
+        proc_fondo_estado(slot_pcb, PROC_BLOQ);
+        turnos_con_trabajo++;
+    }
+    en_servidor = 0;
+}
+
+/* Enciende el servidor (sin pantalla). 0 = listo, -1 = no hay red. */
+static int encender(void) {
+    if (servidor_activo) return 0;
+    if (!net_tiene_ip() && (!net_listo() || net_dhcp(1) != 0)) return -1;
+    for (int i = 0; i < MAX_CONEX; i++) conex[i].estado = C_LIBRE;
+    servidor_activo = 1;
+    turnos_con_trabajo = 0;
+    cambios = 1;
+    slot_pcb = proc_fondo_crear("servidor_web");
+    if (slot_pcb >= 0) {
+        proc_fondo_estado(slot_pcb, PROC_BLOQ);      /* NUEVO -> BLOQUEADO (espera paquetes) */
+        pcb_t lista[MAX_PROCS];
+        int n = proc_obtener_snapshot(lista, MAX_PROCS);
+        for (int i = 0; i < n; i++)
+            if (w_igual(lista[i].nombre, "servidor_web")) pid_servidor = lista[i].pid;
+    }
+    reloj_set_tarea_ociosa(tarea_fondo);
+    audit_registrar(LOG_INFO, kernel_usuario_corto(), "WEB", "Servidor web encendido (puerto 80)");
+    return 0;
+}
+
+static void apagar(void) {
+    if (!servidor_activo) return;
+    reloj_set_tarea_ociosa(0);
+    for (int i = 0; i < MAX_CONEX; i++) {
+        if (conex[i].estado != C_LIBRE)
+            net_tcp_enviar(conex[i].ip, SERVIDOR_WEB_PUERTO, conex[i].puerto, conex[i].snd_nxt, 0, TCP_RST, 0, 0, 0, 0);
+        conex[i].estado = C_LIBRE;
+    }
+    servidor_activo = 0;
+    if (slot_pcb >= 0) proc_fondo_liberar(slot_pcb);
+    slot_pcb = -1;
+    audit_registrar(LOG_INFO, kernel_usuario_corto(), "WEB", "Servidor web apagado");
+}
+
+int servidor_web_activo(void) {
+    return servidor_activo;
+}
+
 static void ejecutar_servidor(void) {
     const char *aviso = 0;
 
-    if (!net_tiene_ip()) {
+    if (!servidor_activo && !net_tiene_ip()) {
         kvga_barra_titulo("ARGOS - SERVIDOR WEB (Módulo 11)");
         kvga_limpiar_area(1, 23, kcol_fondo());
         kvga_texto_en(3, 3, kcol_fondo(), "Pidiendo una IP a VirtualBox (DHCP)...");
@@ -1082,16 +1173,18 @@ static void ejecutar_servidor(void) {
         }
     }
 
-    for (int i = 0; i < MAX_CONEX; i++) conex[i].estado = C_LIBRE;
-    servidor_activo = 1;
+    if (!servidor_activo) encender();
+    else aviso = "El servidor ya estaba encendido en segundo plano.";
     cambios = 1;
-    audit_registrar(LOG_INFO, kernel_usuario_corto(), "WEB", "Servidor web encendido (puerto 80)");
     kvga_cursor_visible(0);
 
     uint32_t ult_dibujo = 0;
+    int seguir_en_fondo = 0;
     while (1) {
+        en_servidor = 1;
         net_procesar_paquetes();     /* llegan segmentos -> servidor_web_rx() */
         servidor_tick();             /* reenvíos y limpieza */
+        en_servidor = 0;
 
         if (cambios && reloj_ticks() - ult_dibujo >= 10) {   /* máx. 10 dibujos por segundo */
             dibujar(aviso);
@@ -1101,6 +1194,7 @@ static void ejecutar_servidor(void) {
 
         int k = teclado_poll_key();
         if (k == KEY_ESC) break;
+        if (k == 'f' || k == 'F') { seguir_en_fondo = 1; break; }   /* Mejora 8 */
         if (k == 'n' || k == 'N') {
             const char *err = 0;
             int r = crear_ejemplo(&err);
@@ -1121,15 +1215,8 @@ static void ejecutar_servidor(void) {
         reloj_hlt();                 /* esperar el siguiente tic (10 ms) */
     }
 
-    /* Apagar: cerrar las conexiones que queden */
-    for (int i = 0; i < MAX_CONEX; i++) {
-        if (conex[i].estado != C_LIBRE)
-            net_tcp_enviar(conex[i].ip, SERVIDOR_WEB_PUERTO, conex[i].puerto, conex[i].snd_nxt, 0, TCP_RST, 0, 0, 0, 0);
-        conex[i].estado = C_LIBRE;
-    }
-    servidor_activo = 0;
     kvga_cursor_visible(1);
-    audit_registrar(LOG_INFO, kernel_usuario_corto(), "WEB", "Servidor web apagado");
+    if (!seguir_en_fondo) apagar();   /* ESC: apagar y cerrar las conexiones que queden */
 }
 
 void servidor_web_abrir_desde_menu(void) {
@@ -1147,12 +1234,63 @@ void servidor_web_cmd(const char *args) {
         else kprint("Creados en la raíz: Prueba.html, estilos.css y script.js. Usa: servidor\n");
         return;
     }
+    /* Mejora 8: segundo plano */
+    if (w_igual(args, "fondo") || w_igual(args, "iniciar")) {
+        if (servidor_activo) { kprint("El servidor web ya está encendido. Mira: servidor estado\n"); return; }
+        kprint("Encendiendo el servidor web en segundo plano...\n");
+        if (encender() != 0) {
+            kprint("Error: no hay red. En VirtualBox: Red -> Adaptador 1 = NAT (Intel PRO/1000 MT).\n");
+            return;
+        }
+        kset_color(0x0A); kprint("Servidor web en segundo plano (PID "); kprint_dec(pid_servidor); kprint(").\n");
+        kset_color(0x07);
+        kprint("En Windows abre: http://localhost:47880/   |   ver: servidor estado, ps\n");
+        kprint("Puedes seguir usando ArgosOS. Para apagarlo: servidor detener\n");
+        return;
+    }
+    if (w_igual(args, "detener") || w_igual(args, "apagar") || w_igual(args, "parar")) {
+        if (!servidor_activo) { kprint("El servidor web ya estaba apagado.\n"); return; }
+        apagar();
+        kprint("Servidor web apagado.\n");
+        return;
+    }
+    if (w_igual(args, "estado")) {
+        char num[12];
+        kset_color(0x0D); kprint("=== Servidor web (Módulo 11 + Mejora 8) ===\n"); kset_color(0x07);
+        kprint("  Estado      : ");
+        if (servidor_activo) { kset_color(0x0A); kprint("encendido, en segundo plano (PID "); kprint_dec(pid_servidor); kprint(")"); }
+        else { kset_color(0x0C); kprint("apagado (enciende con: servidor fondo)"); }
+        kset_color(0x07); kprint("\n");
+        kprint("  Dirección   : http://localhost:47880/  (puerto 80 de ArgosOS)\n");
+        kprint("  Peticiones  : "); kprint_dec(total_peticiones);
+        kprint("   Bytes enviados: "); kprint_dec(total_bytes);
+        kprint("   Conexiones abiertas: "); kprint_dec((uint32_t)conexiones_abiertas()); kprint("\n");
+        kprint("  Turnos con trabajo en segundo plano: "); kprint_dec(turnos_con_trabajo); kprint("\n");
+        if (reg_num > 0) {
+            kprint("  Últimas peticiones:\n");
+            int desde = reg_num > 5 ? reg_num - 5 : 0;
+            for (int i = desde; i < reg_num; i++) {
+                kprint("    "); kprint(registro[i].hora); kprint("  "); kprint(registro[i].metodo); kprint(" ");
+                kprint(registro[i].ruta); kprint("  -> ");
+                w_u32_str((uint32_t)registro[i].codigo, num); kprint(num); kprint("\n");
+            }
+        }
+        return;
+    }
     if (args[0]) {
-        kprint("Uso: servidor            enciende el servidor web (ESC lo apaga)\n");
+        kprint("Uso: servidor            pantalla del servidor (ESC apaga, F lo deja de fondo)\n");
+        kprint("     servidor fondo      lo enciende en segundo plano y sigues usando ArgosOS\n");
+        kprint("     servidor estado     muestra si está encendido y las últimas peticiones\n");
+        kprint("     servidor detener    lo apaga\n");
         kprint("     servidor ejemplo    crea Prueba.html, estilos.css y script.js\n");
         kprint("En Windows abre: http://localhost:47880/Prueba.html\n");
         return;
     }
     ejecutar_servidor();
     kclear();
+    if (servidor_activo) {
+        kset_color(0x0A); kprint("El servidor web sigue encendido en segundo plano (PID ");
+        kprint_dec(pid_servidor); kprint(").\n"); kset_color(0x07);
+        kprint("Mira su estado con: servidor estado (o ps). Apágalo con: servidor detener\n");
+    }
 }

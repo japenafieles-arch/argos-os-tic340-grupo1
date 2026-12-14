@@ -11,6 +11,7 @@
 
 void servidor_web_rx(uint32_t src_ip, const uint8_t *seg, int len);  /* lo llama net.c */
 void servidor_web_abrir_desde_menu(void);   /* Modo Fácil: Internet -> 7 */
-void servidor_web_cmd(const char *args);     /* consola: servidor [ejemplo|ayuda] */
+void servidor_web_cmd(const char *args);     /* consola: servidor [fondo|estado|detener|ejemplo] */
+int  servidor_web_activo(void);              /* Mejora 8: 1 = encendido (en segundo plano o no) */
 
 #endif

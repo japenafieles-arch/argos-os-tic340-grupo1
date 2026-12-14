@@ -23,6 +23,8 @@ void net_http_async_cancelar(void);
 
 /* Módulo 11: piezas que usa el servidor web */
 void net_procesar_paquetes(void);
+int      net_ocupada(void);                /* Mejora 8: 1 = net_poll en curso */
+uint32_t net_paquetes_recibidos(void);    /* Mejora 8: total de tramas leídas */
 int  net_tcp_enviar(uint32_t dst_ip, uint16_t src_p, uint16_t dst_p, uint32_t seq, uint32_t ack,
                     uint8_t flags, uint16_t ventana, const uint8_t *data, uint16_t dlen, int con_mss);
 

@@ -1332,7 +1332,7 @@ static void ui_menu_internet(void) {
         "Consulta definiciones claras de palabras en español o inglés",
         "Traduce palabras y frases entre español e inglés al instante",
         "Comprueba la conexión de red y el acceso a los servicios",
-        "Abre tus .html en Windows: http://localhost:47880/Prueba.html",
+        "Publica tus .html (F = sigue en segundo plano): localhost:47880",
         "Regresa a la pantalla principal de ARGOS OS"
     };
 
@@ -1431,6 +1431,8 @@ int ui_menu_principal(void) {
         kvga_limpiar_area(1, 23, kcol_fondo());
 
         kvga_texto_en(3, 2, kcol_titulo(), "TECNOLÓGICO UNIVERSITARIO ARGOS");
+        if (servidor_web_activo())   /* Mejora 8: proceso en segundo plano */
+            kvga_texto_en(44, 2, kcol_ok(), "Servidor web: encendido (:47880)");
 
         kvga_texto_en(3, 3, kcol_acento(), "Usuario: ");
         kvga_texto_en(12, 3, kcol_aviso(), kernel_usuario_nombre_completo());

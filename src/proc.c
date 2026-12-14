@@ -132,6 +132,13 @@ void proc_fondo_estado(int slot, uint8_t estado) {
     pcbs[slot].cambios_ctx++;
 }
 
+/* Mejora 8: el servidor web suma tics de CPU cuando trabaja */
+void proc_fondo_sumar_tics(int slot, uint32_t tics) {
+    if (slot < FONDO_PRIMER_SLOT || slot >= MAX_PROCS) return;
+    if (pcbs[slot].estado == PROC_LIBRE) return;
+    pcbs[slot].tics_cpu += tics;
+}
+
 void proc_fondo_liberar(int slot) {
     if (slot < FONDO_PRIMER_SLOT || slot >= MAX_PROCS) return;
     pcbs[slot].estado = PROC_LIBRE;

@@ -138,6 +138,9 @@ pasarela, y dice qué hacer. La pasarela elegida se guarda en `pasarela.cfg`
   `Activar_servidor_web.bat` la pone en tus otras máquinas).
 - Internet → *7. Servidor Web* o el comando `servidor`
   (`servidor ejemplo` crea `Prueba.html`, `estilos.css` y `script.js`).
+- Tecla F (o `servidor fondo`): el servidor sigue atendiendo en segundo plano
+  mientras usas ArgosOS (Mejora 8). `servidor estado` y `ps` lo muestran;
+  `servidor detener` lo apaga.
 - En Windows: `http://localhost:47880/Prueba.html` (lista de archivos:
   `http://localhost:47880/`). Tecla E: editar, luego F5 en el navegador.
 - Cada archivo puede tener hasta 32 KB (Mejora 6).
@@ -157,6 +160,7 @@ comentarios "Mejora N" para ubicarla.
 | 5. Tubería `\|` en la consola | 17 (pipes) | tuberia.c, kernel.c | `ls \| buscar txt \| contar` |
 | 6. Archivos de hasta 32 KB con bloques encadenados (FAT) | 12 (archivos: FAT vs inodo) | fs.c, fs.h, servidor_web.c, tuberia.c | `ayuda \| agregar a.txt` (varias veces), `stat a.txt`, `bloques a.txt` |
 | 7. Mini base de datos (tablas, `crear`, `insertar`, `buscar`...) | 19 (SGBD, tablas, SQL) | basedatos.c, fs.c, apps.c, kernel.c | `bd ejemplo`, `bd buscar notas nota>7 ordenar nota desc`; Modo Fácil: Aplicaciones → 5 |
+| 8. Servidor web en segundo plano (proceso de fondo) | 13 (procesos, estados, PCB) | servidor_web.c, reloj.c, net.c, proc.c, ui.c | `servidor fondo`, `ps`, `servidor estado`, `servidor detener`; en la pantalla del servidor, tecla F |
 
 ## Depuración antes de la entrega (14 dic 2026)
 

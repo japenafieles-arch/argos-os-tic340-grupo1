@@ -560,13 +560,26 @@ static void manejar_tcp_rx(uint32_t src_ip, const uint8_t *p, int len) {
     }
 }
 
+/* Mejora 8: cuántas veces se está dentro de net_poll (para que la tarea de
+ * fondo no lo llame a la mitad de otro) y cuántos paquetes llegaron. */
+static int      net_poll_activo = 0;
+static uint32_t net_paquetes_rx = 0;
+
+static void net_poll_real(void);
 static void net_poll(void) {
+    net_poll_activo++;
+    net_poll_real();
+    net_poll_activo--;
+}
+
+static void net_poll_real(void) {
     for (int iter = 0; iter < 32; iter++) {
         int flen = e1000_recibir(rx_frame, sizeof(rx_frame));
         if (flen < (int)sizeof(eth_hdr_t)) break;
 
         const eth_hdr_t *eth = (const eth_hdr_t *)rx_frame;
         uint16_t tipo = ntohs(eth->tipo);
+        net_paquetes_rx++;
 
         if (tipo == ETH_ARP && flen >= (int)(sizeof(eth_hdr_t) + sizeof(arp_pkt_t))) {
             const arp_pkt_t *arp = (const arp_pkt_t *)(rx_frame + sizeof(eth_hdr_t));
@@ -627,6 +640,10 @@ static void net_poll(void) {
 
 /* Módulo 11: el servidor web revisa la tarjeta de red desde su propio bucle */
 void net_procesar_paquetes(void) { net_poll(); }
+
+/* Mejora 8: lo usa el servidor web en segundo plano */
+int      net_ocupada(void)        { return net_poll_activo > 0; }
+uint32_t net_paquetes_recibidos(void) { return net_paquetes_rx; }
 
 /* ---------- DHCP Client ---------- */
 static void dhcp_enviar_pkt(uint8_t msg_type, uint32_t xid, uint32_t req_ip, uint32_t srv_ip) {

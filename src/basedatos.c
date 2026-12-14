@@ -1213,3 +1213,64 @@ void bd_pantalla(void) {
         }
     }
 }
+
+/* ======================================================================
+ *  Mejoras 7 + 8: la tabla como página web
+ *  El servidor web (en segundo plano) publica /bd/notas.tabla como una
+ *  tabla HTML: la escuela puede ver las notas desde el navegador.
+ * ====================================================================== */
+static int h_pos, h_max;
+static char *h_out;
+
+static void h_add(const char *s) {
+    while (*s && h_pos < h_max - 1) h_out[h_pos++] = *s++;
+}
+
+static void h_add_dato(const char *s) {      /* escapa < > & " */
+    for (; *s; s++) {
+        if (*s == '<') h_add("&lt;");
+        else if (*s == '>') h_add("&gt;");
+        else if (*s == '&') h_add("&amp;");
+        else if (*s == '"') h_add("&quot;");
+        else if (h_pos < h_max - 1) h_out[h_pos++] = *s;
+    }
+}
+
+int bd_a_html(const char *archivo, char *out, int max) {
+    char tabla[BD_MAX_NOMBRE + 1];
+    int l = b_len(archivo), le = b_len(BD_EXT);
+    if (l <= le || l - le > BD_MAX_NOMBRE) return -1;
+    b_cpy(tabla, archivo, l - le + 1);
+    if (bd_cargar(tabla)) return -1;
+    h_out = out; h_pos = 0; h_max = max;
+    h_add("<!DOCTYPE html><html lang=\"es\"><head><meta charset=\"utf-8\">"
+          "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>");
+    h_add(tabla);
+    h_add(" - Base de datos de ArgosOS</title><style>"
+          "body{font-family:sans-serif;background:#f3f6fb;color:#1b2a41;margin:2em}"
+          "table{border-collapse:collapse;background:#fff;box-shadow:0 2px 8px #0002}"
+          "th{background:#1b3a5f;color:#fff}th,td{padding:.45em .9em;border-bottom:1px solid #dde}"
+          "td.n{text-align:right}tr:nth-child(even) td{background:#f7f9fc}"
+          "small{color:#667}</style></head><body><h1>Tabla: ");
+    h_add(tabla);
+    h_add("</h1><table><tr>");
+    for (int c = 0; c < T.ncols; c++) { h_add("<th>"); h_add_dato(T.col[c].nombre); h_add("</th>"); }
+    h_add("</tr>");
+    for (int f = 0; f < T.nfilas && h_pos < h_max - 200; f++) {
+        h_add("<tr>");
+        for (int c = 0; c < T.ncols; c++) {
+            h_add(T.col[c].tipo == T_NUMERO ? "<td class=\"n\">" : "<td>");
+            h_add_dato(T.celda[f][c]);
+            h_add("</td>");
+        }
+        h_add("</tr>");
+    }
+    h_add("</table><p><small>");
+    char num[12];
+    u32_txt((uint32_t)T.nfilas, num);
+    h_add(num);
+    h_add(" fila(s). Publicado por el servidor web de ArgosOS desde /bd (Mejoras 7 y 8)."
+          " Actualiza con F5 para ver los cambios.</small></p></body></html>");
+    out[h_pos] = '\0';
+    return h_pos;
+}

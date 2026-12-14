@@ -398,8 +398,25 @@ void reloj_set_tz(int tz) {
 int reloj_get_tz(void) {
     return tz_horas;
 }
+/* Mejora 8 (Clase 13): tarea de fondo en el tiempo ocioso.
+ * Cada vez que un programa espera (una tecla, un paquete, un tic), la CPU
+ * pasa por reloj_hlt(). Antes de dormirla con "hlt" se le da un turno a la
+ * tarea de fondo registrada (el servidor web). Es multitarea cooperativa:
+ * el servidor avanza mientras el programa de primer plano espera. */
+static void (*tarea_ociosa)(void) = 0;
+static int en_tarea_ociosa = 0;
+
+void reloj_set_tarea_ociosa(void (*f)(void)) {
+    tarea_ociosa = f;
+}
+
 void reloj_hlt(void) {
     if (!irq_encendido) return;
+    if (tarea_ociosa && !en_tarea_ociosa) {
+        en_tarea_ociosa = 1;          /* no volver a entrar si la tarea espera */
+        tarea_ociosa();
+        en_tarea_ociosa = 0;
+    }
     cpu_en_idle = 1;
     __asm__ volatile("hlt" ::: "memory");
     cpu_en_idle = 0;

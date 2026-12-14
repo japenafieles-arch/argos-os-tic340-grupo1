@@ -39,7 +39,13 @@ Ver en Windows las páginas web guardadas en ArgosOS (Módulo 11)
 3. Para cambiar la página: tecla E en la pantalla del servidor, guarda con
    ESC y pulsa F5 en el navegador.
 
-El servidor solo responde mientras su pantalla está abierta en ArgosOS.
+4. Para seguir usando ArgosOS con la página publicada, pulsa F en la
+   pantalla del servidor (o escribe  servidor fondo  en la consola).
+   El servidor queda en segundo plano; ESC en su pantalla o
+   servidor detener  lo apagan.
+5. Las tablas de la Base de Datos (Aplicaciones -> 5) también se ven en
+   el navegador, por ejemplo:  http://localhost:47880/bd/notas.tabla
+
 El instalador ya prepara la máquina "ArgosOS". Si usas otra máquina tuya
 (por ejemplo "Proyecto SO"), haz doble clic en  Activar_servidor_web.bat
 o, en PowerShell (cambia el nombre de la máquina, apagada):
