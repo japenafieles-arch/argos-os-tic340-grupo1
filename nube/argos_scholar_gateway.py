@@ -535,7 +535,10 @@ def extraer_paleta_optima(pil_imgs):
     for idx, im in enumerate(muestras):
         montaje.paste(im, (idx * YT_W, 0))
     try:
-        q = montaje.quantize(colors=14, method=Image.Quantize.FASTOCTREE if hasattr(Image, "Quantize") else 2)
+        # Corte por mediana + 3 pasadas de k-means: colores más fieles que el
+        # octree rápido de antes (que daba tonos "corridos" en piel y cielos)
+        q = montaje.quantize(colors=14, method=Image.Quantize.MEDIANCUT if hasattr(Image, "Quantize") else 0,
+                             kmeans=3)
         raw_pal = q.getpalette() or []
         colores = []
         for i in range(14):
@@ -654,9 +657,33 @@ def convertir_lote_pil(pil_imgs, clave=None):
             _yt_pal_prev.move_to_end(clave)
             while len(_yt_pal_prev) > 16:
                 _yt_pal_prev.popitem(last=False)
-    lut = _construir_lut_paleta(pal16)
-    frames = [rgb_a_frame_halfblock(im.tobytes(), lut, YT_W, YT_H) for im in pil_imgs]
+    frames = [_frame_con_paleta(im, pal16) for im in pil_imgs]
     return pal_a_hex(pal16), frames
+
+
+def _frame_con_paleta(im, pal16):
+    """Pasa un cuadro de 64x36 a los 16 colores de la paleta y lo convierte en
+    18 filas de 128 dígitos hex (color de arriba + color de abajo de cada celda ▀).
+
+    Antes se usaba un tramado (dithering) Bayer 2x2: con tan pocos píxeles se
+    veía como una cuadrícula de puntos de dos colores ("fallas de color").
+    Ahora cada píxel toma el color MÁS PARECIDO de la paleta (Pillow lo calcula
+    exacto, en C), sin tramado: la imagen queda limpia."""
+    paleta = Image.new("P", (1, 1))
+    plano = []
+    for _ in range(16):                       # 16 copias = 256 entradas: índice % 16 = color real
+        for c in pal16:
+            plano.extend(c)
+    paleta.putpalette(plano)
+    sin_tramado = Image.Dither.NONE if hasattr(Image, "Dither") else 0
+    idx = im.convert("RGB").quantize(palette=paleta, dither=sin_tramado).tobytes()
+    hd = HEX_DIGS
+    filas = []
+    for r in range(YT_H):
+        top = idx[(r * 2) * YT_W:(r * 2 + 1) * YT_W]
+        bot = idx[(r * 2 + 1) * YT_W:(r * 2 + 2) * YT_W]
+        filas.append("".join(hd[t & 15] + hd[b & 15] for t, b in zip(top, bot)))
+    return "\n".join(filas)
 
 
 # ==================== DEMOS HD 16:9 (64x36 + PALETAS DAC PROPIAS) ====================

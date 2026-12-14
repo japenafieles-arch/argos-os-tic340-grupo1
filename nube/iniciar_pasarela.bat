@@ -45,5 +45,7 @@ echo  En ARGOS ve a Internet -^> 6. Verificar conexion.
 echo.
 set PORT=47810
 set ARGOS_HOST=127.0.0.1
+REM Cerrar una pasarela vieja que siga encendida (si no, la nueva no arranca)
+powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*argos_scholar_gateway*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }" >nul 2>nul
 %PY% argos_scholar_gateway.py
 pause

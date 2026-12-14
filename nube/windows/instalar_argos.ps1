@@ -118,6 +118,17 @@ function Pasarela-Activa {
     }
     return $null
 }
+# Si ya hay una pasarela VIEJA encendida (de una instalación anterior), cerrarla:
+# la nueva no arranca mientras otra ocupe el puerto, y seguiría corriendo la vieja.
+$viejas = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -like '*argos_scholar_gateway*' }
+foreach ($proc in $viejas) {
+    Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue
+}
+if ($viejas) {
+    Bien "Se cerró la pasarela anterior para usar la versión nueva"
+    Start-Sleep -Seconds 2
+}
 if (-not (Pasarela-Activa)) {
     Start-Process -FilePath 'wscript.exe' -ArgumentList "`"$Lanzador`""
     for ($i = 0; $i -lt 15 -and -not (Pasarela-Activa); $i++) { Start-Sleep -Seconds 1 }
