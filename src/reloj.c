@@ -358,7 +358,6 @@ void reloj_cmd_date(const char *args) {
      * 80 columnas y se partía a la mitad de una palabra. */
     kset_color(0x08);
     kprint("  Zona horaria: "); imprimir_tz(tz_horas);
-    if (tz_horas == 0) kprint("  (Ecuador: date tz -5)");
     kprint("\n");
     kset_color(0x07);
 }
