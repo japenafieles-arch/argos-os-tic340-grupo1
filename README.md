@@ -141,6 +141,16 @@ comentarios "Mejora N" para ubicarla.
 | 4. Recordatorios en segundo plano con la IRQ0 | 13 y 14 (procesos, timer) | recordatorio.c, proc.c, reloj.c | `recordar 30s Hola` y `ps` |
 | 5. Tubería `\|` en la consola | 17 (pipes) | tuberia.c, kernel.c | `ls \| buscar txt \| contar` |
 
+## Depuración antes de la entrega (14 dic 2026)
+
+Nueve arreglos (un commit por arreglo). Explicación con el código de cada
+uno en [DEPURACION.md](DEPURACION.md). Los más importantes:
+
+- Ya no se pueden perder todos los archivos al descartar un archivo nuevo.
+- Si el disco queda dañado (apagado a mitad de un guardado), los archivos
+  se recuperan en vez de empezar con el disco vacío.
+- Guardado al cerrar sesión y guardado de emergencia si el sistema se detiene.
+
 ## Historial
 
 Antes el código vivía dentro de scripts `.sh` que generaban todos los archivos.
