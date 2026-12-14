@@ -21,6 +21,7 @@
 #include "youtube.h"
 #include "navegador.h"
 #include "servidor_web.h"
+#include "descargas.h"
 
 #define COLS 80
 #define MAX_HITS_UI 32
@@ -1551,11 +1552,15 @@ static void ui_menu_internet(void) {
 
 /* ==================== MENU PRINCIPAL CON ÍCONOS ====================
  * Rediseño del Modo Fácil: en lugar de una lista del 1 al 9, el menú es una
- * cuadrícula de 3 x 3 íconos dibujados con caracteres de bloque de la tabla
+ * cuadrícula de íconos dibujados con caracteres de bloque de la tabla
  * VGA (sin modo gráfico: sigue siendo pantalla de texto de 80 x 25).
  *
- *  - Cada ícono ocupa un "mosaico" de 24 columnas x 6 filas:
- *        fila 0      -> número del atajo (1-9)
+ * Mejora 12: la cuadrícula pasó de 3 x 3 a 4 x 3 para sumar Buscar,
+ * Descargas y Papelera. Los nueve de antes conservan su número (1-9) y los
+ * nuevos se abren con su letra (B, D, P).
+ *
+ *  - Cada ícono ocupa un "mosaico" de 18 columnas x 6 filas:
+ *        fila 0      -> tecla del atajo (1-9, B, D, P)
  *        filas 1..4  -> dibujo del ícono (hasta 14 columnas)
  *        fila 5      -> nombre corto de la opción
  *  - Flechas (arriba/abajo/izquierda/derecha), Tab, Inicio y Fin mueven la
@@ -1572,7 +1577,7 @@ static void ui_menu_internet(void) {
  */
 
 #define ICO_ALTO   4
-#define MOS_ANCHO  24      /* columnas por mosaico                */
+#define MOS_ANCHO  18      /* columnas por mosaico (Mejora 12: 4 por fila) */
 #define MOS_ALTO   6       /* filas por mosaico                   */
 #define MOS_X0     4       /* columna del primer mosaico          */
 #define MOS_Y0     3       /* fila del primer mosaico             */
@@ -1583,7 +1588,7 @@ typedef struct {
     const char *bg[ICO_ALTO];
 } icono_t;
 
-static const icono_t iconos_menu[9] = {
+static const icono_t iconos_menu[12] = {
     /* 1. Internet: un globo terráqueo (océano azul y continentes verdes) */
     {{ "  _######_  ",
        " ########## ",
@@ -1620,6 +1625,17 @@ static const icono_t iconos_menu[9] = {
        "777777      ",
        "777777      " }},
 
+    /* B. Buscar (Mejora 12): una lupa con mango café */
+    {{ " _##_     ",
+       "#    #    ",
+       " ^##^#_   ",
+       "      ^#_ " },
+     { " BBBB     ",
+       "B    B    ",
+       " BBBB66   ",
+       "      666 " },
+     { "          ", " 1111     ", "          ", "          " }},
+
     /* 4. Aplicaciones: cuatro cuadros de colores (como un cajón de apps) */
     {{ "####  ####",
        "^^^^  ^^^^",
@@ -1644,6 +1660,28 @@ static const icono_t iconos_menu[9] = {
        "555555555555",
        "555555555555",
        "            " }},
+
+    /* D. Descargas (Mejora 12): una flecha verde que baja a una bandeja */
+    {{ "    ##    ",
+       "  ######  ",
+       "_  ^##^  _",
+       "^^^^^^^^^^" },
+     { "    AA    ",
+       "  AAAAAA  ",
+       "7  AAAA  7",
+       "7777777777" },
+     { "          ", "          ", "          ", "          " }},
+
+    /* P. Papelera (Mejora 12): un tacho gris con tapa y rayas */
+    {{ "   _##_   ",
+       " ^######^ ",
+       "  #]#]#]  ",
+       "  ^^^^^^  " },
+     { "   7777   ",
+       " 77777777 ",
+       "  787878  ",
+       "  777777  " },
+     { "          ", "          ", "          ", "          " }},
 
     /* 6. Guardar: un disquete azul con su etiqueta blanca */
     {{ "  ####  _",
@@ -1755,9 +1793,18 @@ static void dibujar_icono(const icono_t *ic, int x, int y, uint8_t fondo) {
     }
 }
 
-/* Dibuja el mosaico i (0-8): fondo, número, ícono centrado y nombre */
+/* Mejora 12: tecla de cada mosaico, en el orden de la cuadrícula 4 x 3 */
+#define N_MOSAICOS 12
+#define MOS_COLS   4
+static const char teclas_menu[N_MOSAICOS] = {
+    '1', '2', '3', 'B',
+    '4', '5', 'D', 'P',
+    '6', '7', '8', '9'
+};
+
+/* Dibuja el mosaico i (0-11): fondo, tecla, ícono centrado y nombre */
 static void dibujar_mosaico(int i, int sel, const char *nombre, const char *estado) {
-    int col = i % 3, fila = i / 3;
+    int col = i % MOS_COLS, fila = i / MOS_COLS;
     int x = MOS_X0 + col * MOS_ANCHO;
     int y = MOS_Y0 + fila * MOS_ALTO;
     uint8_t attr = (i == sel) ? kcol_sel() : kcol_fondo();
@@ -1770,7 +1817,7 @@ static void dibujar_mosaico(int i, int sel, const char *nombre, const char *esta
     for (int f = 0; f < MOS_ALTO; f++) kvga_texto_en(x, y + f, attr, vacio);
 
     /* Número del atajo en la esquina */
-    char num[2] = { (char)('1' + i), '\0' };
+    char num[2] = { teclas_menu[i], '\0' };
     kvga_texto_en(x + 1, y, (i == sel) ? attr : kcol_tenue(), num);
 
     /* Ícono centrado en el mosaico */
@@ -1804,31 +1851,37 @@ int ui_menu_principal(void) {
         u_scpy(aviso, "Disco actualizado a TIC340FS v3 (archivos de hasta 32 KB). Pulsa 6 para guardar.", sizeof(aviso));
     }
 
-    /* Nombre corto que va debajo de cada ícono */
-    static const char * const nombres[9] = {
-        "Internet", "Mis Archivos", "Crear Nuevo",
-        "Aplicaciones", "Juegos", "Guardar",
-        "Ajustes", "Consola", "Salir / Apagar"
+    /* Nombre corto que va debajo de cada ícono (mismo orden que la
+     * cuadrícula y que teclas_menu) */
+    static const char * const nombres[N_MOSAICOS] = {
+        "Internet", "Mis Archivos", "Crear Nuevo", "Buscar",
+        "Aplicaciones", "Juegos", "Descargas", "Papelera",
+        "Guardar", "Ajustes", "Consola", "Salir / Apagar"
     };
-    /* Nombre completo y ayuda de la opción elegida (las mismas categorías
-     * del menú anterior) */
-    static const char * const titulos[9] = {
+    /* Nombre completo y ayuda de la opción elegida */
+    static const char * const titulos[N_MOSAICOS] = {
         "Internet (Académico, YouTube, Diccionario)",
         "Mis Archivos y Carpetas",
         "Crear Archivo o Carpeta",
-        "Aplicaciones y Administrador de Tareas",
+        "Buscar en mis Archivos (por nombre o por texto)",
+        "Aplicaciones, Conversor y Administrador de Tareas",
         "Juegos (Snake, 2048 y Ahorcado)",
+        "Descargas (páginas y PDF en segundo plano)",
+        "Papelera de Reciclaje",
         "Guardar mis Cambios en el Disco",
         "Ajustes (Teclado, Hora, Tema e Internet)",
         "Consola de Comandos (Modo Avanzado)",
         "Cambiar Usuario / Apagar Equipo"
     };
-    static const char * const descs[9] = {
+    static const char * const descs[N_MOSAICOS] = {
         "Artículos científicos, páginas web, diccionario y YouTube",
         "Explora, renombra, copia, mueve y busca tus documentos",
         "Crea una nueva carpeta o empieza un archivo de texto",
-        "Calculadora, agenda, Pomodoro y Administrador de Tareas",
+        "Encuentra un archivo aunque no recuerdes en qué carpeta está",
+        "Calculadora, conversor de unidades, agenda y Pomodoro",
         "Diviértete con Snake, 2048 y Ahorcado (guarda récords)",
+        "Lo que dejas bajando sigue mientras usas ArgosOS",
+        "Lo que borras llega aquí: puedes recuperarlo",
         "Guarda tus archivos y ajustes en el disco (32 KB/archivo)",
         "Cambia teclado, zona horaria, tema visual o red",
         "Terminal completa para comandos técnicos de TIC340",
@@ -1857,11 +1910,32 @@ int ui_menu_principal(void) {
             kvga_texto_en(45, 2, kcol_aviso(), "Desconectada (Ajustes)");
         }
 
-        /* Filas 3..20: la cuadrícula de 3 x 3 íconos */
-        for (int i = 0; i < 9; i++) {
+        /* Filas 3..20: la cuadrícula de 4 x 3 íconos */
+        char est_desc[16], est_pap[16];
+        for (int i = 0; i < N_MOSAICOS; i++) {
             const char *estado = 0;
-            if (i == 5 && fs_hay_cambios()) estado = "¡Pendiente!";
-            else if ((i == 2 || i == 5) && fs_get_rol() == ROL_INVITADO) estado = "Solo lectura";
+            char t = teclas_menu[i];
+            if (t == '6' && fs_hay_cambios()) estado = "¡Pendiente!";
+            else if ((t == '3' || t == '6') && fs_get_rol() == ROL_INVITADO) estado = "Solo lectura";
+            else if (t == 'D' && (descargas_trabajando() || descargas_en_cola() > 0)) {
+                /* Mejora 9: cuántas descargas faltan (la actual + las de la cola) */
+                u_uint_str((uint32_t)(descargas_en_cola() + (descargas_trabajando() ? 1 : 0)), est_desc);
+                int p = u_slen(est_desc);
+                const char *f = " pend.";
+                for (int k = 0; f[k]; k++) est_desc[p++] = f[k];
+                est_desc[p] = '\0';
+                estado = est_desc;
+            } else if (t == 'P') {
+                int n = fs_papelera_ocupacion();   /* Mejora 10 */
+                if (n > 0) {
+                    u_uint_str((uint32_t)n, est_pap);
+                    int p = u_slen(est_pap);
+                    const char *f = " dentro";
+                    for (int k = 0; f[k]; k++) est_pap[p++] = f[k];
+                    est_pap[p] = '\0';
+                    estado = est_pap;
+                }
+            }
             dibujar_mosaico(i, sel, nombres[i], estado);
         }
 
@@ -1891,30 +1965,43 @@ int ui_menu_principal(void) {
             barra_inferior(aviso, 1);
             aviso[0] = '\0';
         } else {
-            barra_inferior("Flechas: moverse | Enter: abrir | 1-9: abrir directo", 0);
+            barra_inferior("Flechas: moverse | Enter: abrir | 1-9, B, D, P: abrir directo", 0);
         }
-        /* El cursor parpadea sobre el número del ícono elegido */
-        kset_cursor(MOS_X0 + (sel % 3) * MOS_ANCHO + 1, MOS_Y0 + (sel / 3) * MOS_ALTO);
+        /* El cursor parpadea sobre la tecla del ícono elegido */
+        kset_cursor(MOS_X0 + (sel % MOS_COLS) * MOS_ANCHO + 1, MOS_Y0 + (sel / MOS_COLS) * MOS_ALTO);
 
         /* Si se pulsó un número, primero se muestra el ícono elegido
          * resaltado y luego se abre (en la vuelta anterior del ciclo). */
         int k;
         if (abrir_directo) { abrir_directo = 0; k = KEY_ENTER; }
         else k = teclado_getkey();
-        if (k == KEY_RIGHT || k == KEY_TAB) sel = (sel + 1) % 9;
-        else if (k == KEY_LEFT)  sel = (sel + 8) % 9;
-        else if (k == KEY_DOWN)  sel = (sel + 3) % 9;
-        else if (k == KEY_UP)    sel = (sel + 6) % 9;
+        if (k == KEY_RIGHT || k == KEY_TAB) sel = (sel + 1) % N_MOSAICOS;
+        else if (k == KEY_LEFT)  sel = (sel + N_MOSAICOS - 1) % N_MOSAICOS;
+        else if (k == KEY_DOWN)  sel = (sel + MOS_COLS) % N_MOSAICOS;
+        else if (k == KEY_UP)    sel = (sel + N_MOSAICOS - MOS_COLS) % N_MOSAICOS;
         else if (k == KEY_HOME)  sel = 0;
-        else if (k == KEY_END)   sel = 8;
-        else if (k >= '1' && k <= '9') { sel = k - '1'; abrir_directo = 1; continue; }
+        else if (k == KEY_END)   sel = N_MOSAICOS - 1;
+        else {
+            /* Atajo directo: 1-9 o la letra del ícono (b, d, p) */
+            int tk = (k >= 'a' && k <= 'z') ? k - 32 : k;
+            int hallado = -1;
+            for (int i = 0; i < N_MOSAICOS; i++) if (teclas_menu[i] == tk) hallado = i;
+            if (hallado >= 0) { sel = hallado; abrir_directo = 1; continue; }
+        }
 
         if (k == KEY_ENTER) {
-            if (sel == 0) {
+            char t = teclas_menu[sel];
+            if (t == 'B') {
+                ui_buscador();                    /* Mejora 11 */
+            } else if (t == 'D') {
+                descargas_pantalla();             /* Mejora 9 */
+            } else if (t == 'P') {
+                ui_papelera();                    /* Mejora 10 */
+            } else if (t == '1') {
                 ui_menu_internet();
-            } else if (sel == 1) {
+            } else if (t == '2') {
                 ui_explorador_archivos();
-            } else if (sel == 2) {
+            } else if (t == '3') {
                 if (fs_get_rol() == ROL_INVITADO) {
                     u_scpy(aviso, "Modo Invitado: solo tienes permiso de lectura.", sizeof(aviso));
                 } else {
@@ -1936,22 +2023,22 @@ int ui_menu_principal(void) {
                         }
                     }
                 }
-            } else if (sel == 3) {
+            } else if (t == '4') {
                 apps_menu();
-            } else if (sel == 4) {
+            } else if (t == '5') {
                 juegos_menu();
-            } else if (sel == 5) {
+            } else if (t == '6') {
                 const char *err = 0;
                 if (fs_save_silencioso(&err) == 0) {
                     u_scpy(aviso, "¡Listo! Tus archivos y ajustes quedaron guardados en el disco.", sizeof(aviso));
                 } else {
                     u_scpy(aviso, err ? err : "No se pudo guardar en el disco.", sizeof(aviso));
                 }
-            } else if (sel == 6) {
+            } else if (t == '7') {
                 ui_ajustes();
-            } else if (sel == 7) {
+            } else if (t == '8') {
                 return 0; /* ir a consola avanzada */
-            } else if (sel == 8) {
+            } else if (t == '9') {
                 int r = ui_menu_salir();
                 if (r > 0) return r;
             }
