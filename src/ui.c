@@ -34,6 +34,7 @@ extern void kvga_texto_en(int x, int y, uint8_t color, const char *s);
 extern void kvga_dibujar_caja(int x0, int y0, int ancho, int alto, uint8_t fondo, uint8_t borde);
 extern void kvga_barra_titulo(const char *t);
 extern void kvga_limpiar_area(int y_ini, int y_fin, uint8_t color);
+extern void kvga_poner(int x, int y, uint8_t color, uint8_t glifo);
 extern void kset_cursor(int x, int y);
 extern const char *kernel_usuario_nombre_completo(void);
 extern const char *kernel_usuario_desc_permisos(void);
@@ -1393,9 +1394,254 @@ static void ui_menu_internet(void) {
 }
 #undef N_OPS
 
-/* ==================== MENU PRINCIPAL INTERACTIVO ==================== */
+/* ==================== MENU PRINCIPAL CON ÍCONOS ====================
+ * Rediseño del Modo Fácil: en lugar de una lista del 1 al 9, el menú es una
+ * cuadrícula de 3 x 3 íconos dibujados con caracteres de bloque de la tabla
+ * VGA (sin modo gráfico: sigue siendo pantalla de texto de 80 x 25).
+ *
+ *  - Cada ícono ocupa un "mosaico" de 24 columnas x 6 filas:
+ *        fila 0      -> número del atajo (1-9)
+ *        filas 1..4  -> dibujo del ícono (hasta 14 columnas)
+ *        fila 5      -> nombre corto de la opción
+ *  - Flechas (arriba/abajo/izquierda/derecha), Tab, Inicio y Fin mueven la
+ *    selección; Enter abre. Las teclas 1-9 siguen abriendo directamente.
+ *
+ * Cómo se describe un ícono: tres juegos de 4 cadenas del mismo largo.
+ *   g  = forma. Cada letra se traduce a un carácter de la tabla VGA:
+ *        '#' bloque lleno   '^' mitad de arriba   '_' mitad de abajo
+ *        '[' mitad izquierda ']' mitad derecha    '-' línea
+ *        'o' punto          '*' cuadradito        'u' guion bajo _
+ *        otro = se escribe tal cual
+ *   fg = color del carácter (un dígito hexadecimal 0-F por celda)
+ *   bg = color de fondo (0-7 por celda; espacio = fondo del mosaico)
+ */
+
+#define ICO_ALTO   4
+#define MOS_ANCHO  24      /* columnas por mosaico                */
+#define MOS_ALTO   6       /* filas por mosaico                   */
+#define MOS_X0     4       /* columna del primer mosaico          */
+#define MOS_Y0     3       /* fila del primer mosaico             */
+
+typedef struct {
+    const char *g[ICO_ALTO];
+    const char *fg[ICO_ALTO];
+    const char *bg[ICO_ALTO];
+} icono_t;
+
+static const icono_t iconos_menu[9] = {
+    /* 1. Internet: un globo terráqueo (océano azul y continentes verdes) */
+    {{ "  _######_  ",
+       " ########## ",
+       " ########## ",
+       "  ^######^  " },
+     { "  99AAA999  ",
+       " 9AAAA99AA9 ",
+       " 99AA999AA9 ",
+       "  999AA999  " },
+     { "            ", "            ", "            ", "            " }},
+
+    /* 2. Mis Archivos: una carpeta amarilla con una hoja asomando */
+    {{ "_____       ",
+       "  _______   ",
+       "############",
+       "^^^^^^^^^^^^" },
+     { "66666       ",
+       "  FFFFFFF   ",
+       "EEEEEEEEEEEE",
+       "EEEEEEEEEEEE" },
+     { "            ", "666666666666", "            ", "            " }},
+
+    /* 3. Crear: una hoja en blanco con un signo + verde */
+    {{ "     _      ",
+       " ---    _#_ ",
+       " ---    ^#^ ",
+       " --         " },
+     { "     F      ",
+       "000000  AAA ",
+       "000000  AAA ",
+       "000000      " },
+     { "77777       ",
+       "777777      ",
+       "777777      ",
+       "777777      " }},
+
+    /* 4. Aplicaciones: cuatro cuadros de colores (como un cajón de apps) */
+    {{ "####  ####",
+       "^^^^  ^^^^",
+       "####  ####",
+       "^^^^  ^^^^" },
+     { "CCCC  AAAA",
+       "CCCC  AAAA",
+       "9999  EEEE",
+       "9999  EEEE" },
+     { "          ", "          ", "          ", "          " }},
+
+    /* 5. Juegos: un control de videojuegos con cruceta y botones */
+    {{ " __________ ",
+       "  _#_   *   ",
+       "  ^#^ *   * ",
+       " ^^^    ^^^ " },
+     { " 5555555555 ",
+       "  FFF   C   ",
+       "  FFF A   E ",
+       " 555    555 " },
+     { "            ",
+       "555555555555",
+       "555555555555",
+       "            " }},
+
+    /* 6. Guardar: un disquete azul con su etiqueta blanca */
+    {{ "  ####  _",
+       "         ",
+       " ####### ",
+       " ####### " },
+     { "  7787  1",
+       "         ",
+       " FFFFFFF ",
+       " FFFFFFF " },
+     { "11111111 ",
+       "111111111",
+       "111111111",
+       "111111111" }},
+
+    /* 7. Ajustes: un engranaje con su agujero en el centro */
+    {{ "_ _###_ _",
+       "^###^###^",
+       "_###_###_",
+       "^ ^###^ ^" },
+     { "777777777",
+       "777777777",
+       "777777777",
+       "777777777" },
+     { "         ", "         ", "         ", "         " }},
+
+    /* 8. Consola: una ventana de terminal negra con el cursor >_ */
+    {{ "#^^^^^^^^^^#",
+       "# >u       #",
+       "#          #",
+       "^^^^^^^^^^^^" },
+     { "777777777777",
+       "7 AA       7",
+       "7          7",
+       "777777777777" },
+     { "000000000000",
+       "000000000000",
+       "000000000000",
+       "            " }},
+
+    /* 9. Salir / Apagar: el símbolo de encendido */
+    {{ " _^ # ^_ ",
+       "#   #   #",
+       "^_     _^",
+       "  ^^^^^  " },
+     { " CC C CC ",
+       "C   C   C",
+       "CC     CC",
+       "  CCCCC  " },
+     { "         ", "         ", "         ", "         " }},
+};
+
+/* Traduce la letra de la "forma" al carácter de la tabla VGA (CP437) */
+static uint8_t icono_glifo(char c) {
+    switch (c) {
+        case '#': return 0xDB;   /* █ */
+        case '^': return 0xDF;   /* ▀ */
+        case '_': return 0xDC;   /* ▄ */
+        case '[': return 0xDD;   /* ▌ */
+        case ']': return 0xDE;   /* ▐ */
+        case '-': return 0xC4;   /* ─ */
+        case 'o': return 0x07;   /* • */
+        case '*': return 0xFE;   /* ■ */
+        case 'u': return '_';    /* guion bajo (el '_' ya es ▄) */
+        default:  return (uint8_t)c;
+    }
+}
+
+static int hex_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+}
+
+/* Dibuja el ícono "ic" con su esquina superior izquierda en (x, y).
+ * fondo = color de fondo del mosaico (0-7). Si un color del ícono es igual
+ * al fondo (por ejemplo, gris sobre el tema claro), se cambia por negro o
+ * blanco para que el dibujo no desaparezca. En el tema Retro Verde todo se
+ * dibuja en tonos verdes. */
+static void dibujar_icono(const icono_t *ic, int x, int y, uint8_t fondo) {
+    int verde = (kernel_get_tema() == 2);
+    for (int f = 0; f < ICO_ALTO; f++) {
+        for (int c = 0; ic->g[f][c]; c++) {
+            int fg = hex_val(ic->fg[f][c]);
+            int bg = hex_val(ic->bg[f][c]);
+            if (fg < 0) fg = 0x0F;
+            if (bg < 0 || bg > 7) bg = fondo;     /* sin fondo propio */
+
+            if (verde) {
+                /* Colores oscuros (azul, café, rojo oscuro...) -> verde oscuro;
+                 * colores claros -> verde brillante. Así el globo conserva
+                 * sus continentes aunque todo sea verde. */
+                int oscuro = (fg == 0 || fg == 1 || fg == 4 || fg == 6 ||
+                              fg == 8 || fg == 9);
+                fg = oscuro ? 0x02 : 0x0A;
+                if (bg != fondo) bg = (fondo == 0) ? 0x02 : 0x00;
+                if (fg == bg) fg = 0x0A;
+            } else {
+                if (bg == fondo && bg != 0 && ic->bg[f][c] != ' ')
+                    bg = 0;                       /* p. ej. disquete azul sobre selección azul */
+                if ((fg & 7) == bg && fg != 0x0F)
+                    fg = (bg == 0 || bg == 1 || bg == 4 || bg == 5) ? 0x0F : 0x00;
+            }
+            char ch = ic->g[f][c];
+            uint8_t glifo = icono_glifo(ch);
+            kvga_poner(x + c, y + f, (uint8_t)((bg << 4) | (fg & 0x0F)), glifo);
+        }
+    }
+}
+
+/* Dibuja el mosaico i (0-8): fondo, número, ícono centrado y nombre */
+static void dibujar_mosaico(int i, int sel, const char *nombre, const char *estado) {
+    int col = i % 3, fila = i / 3;
+    int x = MOS_X0 + col * MOS_ANCHO;
+    int y = MOS_Y0 + fila * MOS_ALTO;
+    uint8_t attr = (i == sel) ? kcol_sel() : kcol_fondo();
+    uint8_t fondo = (uint8_t)((attr >> 4) & 0x07);
+
+    /* Fondo del mosaico (el elegido se pinta con el color de selección) */
+    char vacio[MOS_ANCHO - 1];
+    for (int c = 0; c < MOS_ANCHO - 2; c++) vacio[c] = ' ';
+    vacio[MOS_ANCHO - 2] = '\0';
+    for (int f = 0; f < MOS_ALTO; f++) kvga_texto_en(x, y + f, attr, vacio);
+
+    /* Número del atajo en la esquina */
+    char num[2] = { (char)('1' + i), '\0' };
+    kvga_texto_en(x + 1, y, (i == sel) ? attr : kcol_tenue(), num);
+
+    /* Ícono centrado en el mosaico */
+    const icono_t *ic = &iconos_menu[i];
+    int ancho_ic = u_slen(ic->g[0]);
+    dibujar_icono(ic, x + (MOS_ANCHO - 2 - ancho_ic) / 2, y + 1, fondo);
+
+    /* Nombre (y estado, si hay) centrado debajo del ícono */
+    char linea[MOS_ANCHO];
+    int n = 0;
+    for (int k = 0; nombre[k] && n < MOS_ANCHO - 3; k++) linea[n++] = nombre[k];
+    linea[n] = '\0';
+    int visibles = 0;   /* las letras con tilde ocupan 2 bytes y 1 casilla */
+    for (int k = 0; linea[k]; k++) if (((uint8_t)linea[k] & 0xC0) != 0x80) visibles++;
+    uint8_t col_nom = (i == sel) ? attr : (uint8_t)((attr & 0xF0) | (kcol_dato() & 0x0F));
+    if (estado && estado[0]) {
+        /* Con estado, el nombre va en la fila 5 y el estado en la esquina */
+        kvga_texto_en(x + MOS_ANCHO - 3 - u_slen(estado), y,
+                      (i == sel) ? attr : kcol_aviso(), estado);
+    }
+    kvga_texto_en(x + (MOS_ANCHO - 2 - visibles) / 2, y + 5, col_nom, linea);
+}
+
 int ui_menu_principal(void) {
     int sel = 0;
+    int abrir_directo = 0;
     char aviso[76];
     aviso[0] = '\0';
 
@@ -1403,16 +1649,24 @@ int ui_menu_principal(void) {
         u_scpy(aviso, "Disco actualizado a TIC340FS v3 (archivos de hasta 32 KB). Pulsa 6 para guardar.", sizeof(aviso));
     }
 
+    /* Nombre corto que va debajo de cada ícono */
+    static const char * const nombres[9] = {
+        "Internet", "Mis Archivos", "Crear Nuevo",
+        "Aplicaciones", "Juegos", "Guardar",
+        "Ajustes", "Consola", "Salir / Apagar"
+    };
+    /* Nombre completo y ayuda de la opción elegida (las mismas categorías
+     * del menú anterior) */
     static const char * const titulos[9] = {
-        "1. Internet (Académico, YouTube, Diccionario)",
-        "2. Mis Archivos y Carpetas",
-        "3. Crear Archivo o Carpeta",
-        "4. Aplicaciones y Administrador de Tareas",
-        "5. Juegos (Snake, 2048 y Ahorcado)",
-        "6. Guardar mis Cambios en el Disco",
-        "7. Ajustes (Teclado, Hora, Tema e Internet)",
-        "8. Consola de Comandos (Modo Avanzado)",
-        "9. Cambiar Usuario / Apagar Equipo"
+        "Internet (Académico, YouTube, Diccionario)",
+        "Mis Archivos y Carpetas",
+        "Crear Archivo o Carpeta",
+        "Aplicaciones y Administrador de Tareas",
+        "Juegos (Snake, 2048 y Ahorcado)",
+        "Guardar mis Cambios en el Disco",
+        "Ajustes (Teclado, Hora, Tema e Internet)",
+        "Consola de Comandos (Modo Avanzado)",
+        "Cambiar Usuario / Apagar Equipo"
     };
     static const char * const descs[9] = {
         "Artículos científicos, páginas web, diccionario y YouTube",
@@ -1430,75 +1684,75 @@ int ui_menu_principal(void) {
         kvga_barra_titulo("ARGOS OS - MENÚ PRINCIPAL");
         kvga_limpiar_area(1, 23, kcol_fondo());
 
-        kvga_texto_en(3, 2, kcol_titulo(), "TECNOLÓGICO UNIVERSITARIO ARGOS");
+        /* Fila 1: institución y servidor web; fila 2: usuario y red */
+        kvga_texto_en(4, 1, kcol_titulo(), "TECNOLÓGICO UNIVERSITARIO ARGOS");
         if (servidor_web_activo())   /* Mejora 8: proceso en segundo plano */
-            kvga_texto_en(44, 2, kcol_ok(), "Servidor web: encendido (:47880)");
+            kvga_texto_en(44, 1, kcol_ok(), "Servidor web: encendido (:47880)");
 
-        kvga_texto_en(3, 3, kcol_acento(), "Usuario: ");
-        kvga_texto_en(12, 3, kcol_aviso(), kernel_usuario_nombre_completo());
-        kvga_texto_en(36, 3, kcol_tenue(), "|  Red: ");
+        kvga_texto_en(4, 2, kcol_acento(), "Usuario: ");
+        kvga_texto_en(13, 2, kcol_aviso(), kernel_usuario_nombre_completo());
+        kvga_texto_en(37, 2, kcol_tenue(), "|  Red: ");
         if (net_tiene_ip()) {
             char ip_s[20];
             u_ip_str(net_mi_ip(), ip_s);
-            kvga_texto_en(44, 3, kcol_ok(), "Conectado (");
-            kvga_texto_en(55, 3, kcol_dato(), ip_s);
-            kvga_texto_en(55 + u_slen(ip_s), 3, kcol_ok(), ")");
+            kvga_texto_en(45, 2, kcol_ok(), "Conectado (");
+            kvga_texto_en(56, 2, kcol_dato(), ip_s);
+            kvga_texto_en(56 + u_slen(ip_s), 2, kcol_ok(), ")");
         } else {
-            kvga_texto_en(44, 3, kcol_aviso(), "Desconectada (Ajustes)");
+            kvga_texto_en(45, 2, kcol_aviso(), "Desconectada (Ajustes)");
         }
 
-        const int x0 = 5, y0 = 4, ancho = 70, alto = 16;
-        kvga_dibujar_caja(x0, y0, ancho, alto, kcol_caja(), kcol_borde());
-        kvga_texto_en(x0 + 21, y0 + 1, kcol_caja_tit(), "¿QUÉ DESEAS HACER HOY?");
-
+        /* Filas 3..20: la cuadrícula de 3 x 3 íconos */
         for (int i = 0; i < 9; i++) {
-            int y = y0 + 3 + i;
-            uint8_t col = (i == sel) ? kcol_sel() : kcol_caja();
-            char bg[67];
-            for (int c = 0; c < 66; c++) bg[c] = ' ';
-            bg[66] = '\0';
-            kvga_texto_en(x0 + 2, y, col, bg);
-            kvga_texto_en(x0 + 4, y, col, i == sel ? "> " : "  ");
-            kvga_texto_en(x0 + 6, y, col, titulos[i]);
-
-            if (i == 5 && fs_hay_cambios()) {
-                kvga_texto_en(x0 + 45, y, i == sel ? kcol_sel() : kcol_caja_tit(), "[Cambios pendientes]");
-            } else if ((i == 2 || i == 5) && fs_get_rol() == ROL_INVITADO) {
-                kvga_texto_en(x0 + 49, y, i == sel ? kcol_sel() : kcol_caja_ten(), "(Solo lectura)");
-            }
+            const char *estado = 0;
+            if (i == 5 && fs_hay_cambios()) estado = "¡Pendiente!";
+            else if ((i == 2 || i == 5) && fs_get_rol() == ROL_INVITADO) estado = "Solo lectura";
+            dibujar_mosaico(i, sel, nombres[i], estado);
         }
 
-        kvga_texto_en(x0 + 4, y0 + 13, kcol_borde(), "Ayuda: ");
-        kvga_texto_en(x0 + 11, y0 + 13, kcol_caja_ten(), descs[sel]);
+        /* Filas 21-22: nombre completo y ayuda de la opción elegida */
+        kvga_texto_en(4, 21, kcol_acento(), "> ");
+        kvga_texto_en(6, 21, kcol_titulo(), titulos[sel]);
+        kvga_texto_en(6, 22, kcol_fondo(), descs[sel]);
 
+        /* Fila 23: recursos del sistema */
         int usados = 0, a = 0, d = 0;
         fs_contar_nodos(&usados, &a, &d, 0);
         char ram_s[12], k_s[12], u_s[12];
         u_uint_str(mem_ram_mb(), ram_s);
         u_uint_str(mem_kernel_kb(), k_s);
         u_uint_str((uint32_t)usados, u_s);
-        kvga_texto_en(5, 21, kcol_tenue(), "Recursos: Kernel ");
-        kvga_texto_en(22, 21, kcol_ok(), k_s);
-        kvga_texto_en(22 + u_slen(k_s), 21, kcol_tenue(), " KB | RAM ");
-        int px = 22 + u_slen(k_s) + 10;
-        kvga_texto_en(px, 21, kcol_fondo(), ram_s);
-        kvga_texto_en(px + u_slen(ram_s), 21, kcol_tenue(), " MB | Archivos: ");
+        kvga_texto_en(4, 23, kcol_tenue(), "Recursos: Kernel ");
+        kvga_texto_en(21, 23, kcol_ok(), k_s);
+        kvga_texto_en(21 + u_slen(k_s), 23, kcol_tenue(), " KB | RAM ");
+        int px = 21 + u_slen(k_s) + 10;
+        kvga_texto_en(px, 23, kcol_fondo(), ram_s);
+        kvga_texto_en(px + u_slen(ram_s), 23, kcol_tenue(), " MB | Archivos: ");
         px += u_slen(ram_s) + 16;
-        kvga_texto_en(px, 21, kcol_dato(), u_s);
-        kvga_texto_en(px + u_slen(u_s), 21, kcol_tenue(), "/128 (32KB)");
+        kvga_texto_en(px, 23, kcol_dato(), u_s);
+        kvga_texto_en(px + u_slen(u_s), 23, kcol_tenue(), "/128 (32KB)");
 
         if (aviso[0]) {
             barra_inferior(aviso, 1);
             aviso[0] = '\0';
         } else {
-            barra_inferior("Flechas Arr/Abj o teclas 1-9: Elegir opción | Enter: Abrir", 0);
+            barra_inferior("Flechas: moverse | Enter: abrir | 1-9: abrir directo", 0);
         }
-        kset_cursor(x0 + 4, y0 + 3 + sel);
+        /* El cursor parpadea sobre el número del ícono elegido */
+        kset_cursor(MOS_X0 + (sel % 3) * MOS_ANCHO + 1, MOS_Y0 + (sel / 3) * MOS_ALTO);
 
-        int k = teclado_getkey();
-        if (k == KEY_UP) sel = (sel + 8) % 9;
-        else if (k == KEY_DOWN) sel = (sel + 1) % 9;
-        else if (k >= '1' && k <= '9') { sel = k - '1'; k = KEY_ENTER; }
+        /* Si se pulsó un número, primero se muestra el ícono elegido
+         * resaltado y luego se abre (en la vuelta anterior del ciclo). */
+        int k;
+        if (abrir_directo) { abrir_directo = 0; k = KEY_ENTER; }
+        else k = teclado_getkey();
+        if (k == KEY_RIGHT || k == KEY_TAB) sel = (sel + 1) % 9;
+        else if (k == KEY_LEFT)  sel = (sel + 8) % 9;
+        else if (k == KEY_DOWN)  sel = (sel + 3) % 9;
+        else if (k == KEY_UP)    sel = (sel + 6) % 9;
+        else if (k == KEY_HOME)  sel = 0;
+        else if (k == KEY_END)   sel = 8;
+        else if (k >= '1' && k <= '9') { sel = k - '1'; abrir_directo = 1; continue; }
 
         if (k == KEY_ENTER) {
             if (sel == 0) {
@@ -1520,7 +1774,7 @@ int ui_menu_principal(void) {
                         if (popup_entrada("Crear Nueva Carpeta", "Nombre de la carpeta: ", nom, 32) && nom[0]) {
                             const char *err = 0;
                             if (fs_mkdir_silencioso(nom, &err) >= 0) {
-                                u_scpy(aviso, "Carpeta creada. Ábrela en opción 2 o guarda con opción 6.", sizeof(aviso));
+                                u_scpy(aviso, "Carpeta creada. Ábrela en Mis Archivos o guarda con Guardar (6).", sizeof(aviso));
                             } else {
                                 u_scpy(aviso, err ? err : "No se pudo crear la carpeta.", sizeof(aviso));
                             }

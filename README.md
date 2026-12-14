@@ -13,7 +13,7 @@ ArgosOS/
 │   ├── boot.s        Punto de entrada (_start) y cabecera multiboot
 │   ├── cpu.s         GDT, IDT, excepciones, IRQ y cambio de contexto
 │   ├── kernel.c      Arranque, usuarios y shell de comandos
-│   ├── ui.c          Menú Fácil y explorador de archivos
+│   ├── ui.c          Menú Fácil (cuadrícula de íconos) y explorador de archivos
 │   ├── fs.c          Sistema de archivos TIC340FS
 │   ├── tuberia.c     Tubería | de la consola (Mejora 5)
 │   ├── recordatorio.c Recordatorios en segundo plano (Mejora 4)
@@ -165,6 +165,13 @@ comentarios "Mejora N" para ubicarla.
 Las mejoras 6, 7 y 8 (archivos de 32 KB, base de datos y servidor en segundo
 plano) se explican con su código en [MEJORAS_FINALES.md](MEJORAS_FINALES.md);
 las capturas están en `capturas/`.
+
+## Modo Fácil con íconos (14 dic 2026)
+
+El menú principal del Modo Fácil es ahora una cuadrícula de 3 x 3 íconos
+dibujados con caracteres de bloque VGA (sin modo gráfico), con el nombre debajo
+de cada uno. Se elige con las flechas y Enter; las teclas 1-9 siguen sirviendo
+de atajo. Explicación con el código en [MODO_FACIL_ICONOS.md](MODO_FACIL_ICONOS.md).
 
 ## Depuración antes de la entrega (14 dic 2026)
 

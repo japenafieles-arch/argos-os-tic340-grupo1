@@ -380,6 +380,14 @@ void kvga_barra_titulo(const char *t) {
     barra_titulo(t);
 }
 
+/* Modo Fácil con íconos: escribe UN carácter de la tabla VGA (CP437) tal
+ * cual, sin pasar por la conversión UTF-8. Así se pueden usar los bloques
+ * █ ▀ ▄ ▌ ▐ (0xDB, 0xDF, 0xDC, 0xDD, 0xDE) para dibujar los íconos. */
+void kvga_poner(int x, int y, uint8_t color, uint8_t glifo) {
+    if (x < 0 || x >= COLS || y < 0 || y >= ROWS) return;
+    vga[y * COLS + x] = (uint16_t)((color << 8) | glifo);
+}
+
 void kvga_limpiar_area(int y_ini, int y_fin, uint8_t color) {
     if (y_ini < 0) y_ini = 0;
     if (y_fin >= ROWS) y_fin = ROWS - 1;
