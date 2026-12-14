@@ -103,7 +103,13 @@ typedef struct {
     char     pet[PET_MAX];
     int      pet_len;
     char     resp[RESP_MAX];
-    int      resp_len;
+    int      resp_len;     /* bytes totales de la respuesta (cabecera + cuerpo) */
+    /* Mejora 6: un archivo de TIC340FS (hasta 32 KB) no se copia entero a
+     * resp: se manda la cabecera desde resp y el cuerpo se va leyendo del
+     * archivo por partes, segmento a segmento. */
+    int16_t  arch_id;      /* -1 = el cuerpo está en resp */
+    uint32_t arch_tam;     /* bytes del archivo en TIC340FS */
+    int      cab_len;      /* bytes de la cabecera en resp */
 } conexion_t;
 
 static conexion_t conex[MAX_CONEX];
@@ -217,6 +223,52 @@ static void utf8_a_vga_str(char *s) {
     *w = '\0';
 }
 
+/* ---------- Mejora 6: cuerpo leído del archivo por partes ----------
+ * Pasa el archivo a UTF-8 (las mismas reglas que vga_a_utf8) y copia en
+ * 'out' solo los bytes de salida que van de 'desde' a 'desde + max'.
+ * Si out es NULL solo cuenta: así se calcula el Content-Length. */
+static char     lect[512];          /* ventana del archivo ya leída */
+static uint32_t lect_ini = 0;
+static int      lect_n = 0;
+
+static int byte_arch(int16_t id, uint32_t pos) {
+    if (pos < lect_ini || pos >= lect_ini + (uint32_t)lect_n) {
+        lect_n = fs_leer_nodo(id, pos, lect, sizeof(lect));
+        lect_ini = pos;
+        if (lect_n <= 0) { lect_n = 0; return -1; }
+    }
+    return (uint8_t)lect[pos - lect_ini];
+}
+
+static uint32_t utf8_de_archivo(int16_t id, uint32_t tam, uint32_t desde, char *out, int max) {
+    uint32_t o = 0;          /* posición en la salida UTF-8 */
+    int n = 0;               /* bytes copiados a out */
+    lect_n = 0;              /* leer de nuevo (el archivo pudo cambiar) */
+    for (uint32_t i = 0; i < tam; i++) {
+        if (out && (n >= max)) break;
+        int c = byte_arch(id, i);
+        if (c < 0) break;
+        uint8_t sal[2];
+        int k = 0;
+        if (c < 0x80) sal[k++] = (uint8_t)c;
+        else {
+            int sig = (i + 1 < tam) ? byte_arch(id, i + 1) : -1;
+            if ((c == 0xC2 || c == 0xC3) && sig >= 0 && (sig & 0xC0) == 0x80) {
+                sal[k++] = (uint8_t)c; sal[k++] = (uint8_t)sig; i++;     /* ya era UTF-8 */
+            } else {
+                int t = 0;
+                while (t < TABLA_N && tabla_vga[t] != c) t++;
+                if (t < TABLA_N) { sal[k++] = tabla_u8a[t]; sal[k++] = tabla_u8b[t]; }
+                else sal[k++] = '?';
+            }
+        }
+        for (int j = 0; j < k; j++, o++) {
+            if (out && o >= desde && n < max) out[n++] = (char)sal[j];
+        }
+    }
+    return out ? (uint32_t)n : o;
+}
+
 /* ======================================================================
  *  PARTE 1: TCP del lado del servidor
  * ====================================================================== */
@@ -239,8 +291,20 @@ static void enviar_pendiente(conexion_t *c) {
         if (n > c->mss) n = c->mss;
         if (n > libre)  n = libre;
         int off = (int)(c->snd_nxt - (c->iss + 1));
+        const uint8_t *trozo = (const uint8_t *)c->resp + off;
+        if (c->arch_id >= 0) {
+            /* Mejora 6: cabecera desde resp + cuerpo leído del archivo */
+            static char seg[1400];
+            int m = 0;
+            while (m < (int)n && off + m < c->cab_len) { seg[m] = c->resp[off + m]; m++; }
+            if (m < (int)n) {
+                uint32_t desde = (uint32_t)(off + m - c->cab_len);
+                m += (int)utf8_de_archivo(c->arch_id, c->arch_tam, desde, seg + m, (int)n - m);
+            }
+            trozo = (const uint8_t *)seg;
+        }
         net_tcp_enviar(c->ip, SERVIDOR_WEB_PUERTO, c->puerto, c->snd_nxt, c->rcv_nxt,
-                       TCP_ACK | TCP_PSH, MI_VENTANA, (const uint8_t *)c->resp + off, (uint16_t)n, 0);
+                       TCP_ACK | TCP_PSH, MI_VENTANA, trozo, (uint16_t)n, 0);
         c->snd_nxt += n;
         c->t_envio = reloj_ticks();
     }
@@ -347,6 +411,7 @@ void servidor_web_rx(uint32_t src_ip, const uint8_t *p, int len) {
         c->reenvios    = 0;
         c->pet_len     = 0;
         c->resp_len    = 0;
+        c->arch_id     = -1;
         c->t_actividad = reloj_ticks();
         /* Opciones del SYN: buscar la MSS (opción 2) */
         for (int i = 20; i + 1 < hlen; ) {
@@ -556,7 +621,7 @@ static void pagina_carpeta(int16_t dir) {
         mostrados++;
     }
     if (!mostrados) c_add("<li>(carpeta vacía)</li>");
-    c_add("</ul><p><small>Servidor web de ArgosOS: cada archivo puede tener hasta 4096 bytes.</small></p></body></html>");
+    c_add("</ul><p><small>Servidor web de ArgosOS: cada archivo puede tener hasta 32 KB.</small></p></body></html>");
 }
 
 static void anotar(const char *metodo, const char *ruta, int codigo, uint32_t bytes) {
@@ -634,6 +699,8 @@ static void empaquetar(conexion_t *c, int codigo, const char *mime, const char *
     partes[5] = num;
     for (int p = 0; p < (int)(sizeof(partes) / sizeof(partes[0])); p++)
         for (const char *s = partes[p]; *s && r < RESP_MAX; s++) c->resp[r++] = *s;
+    c->arch_id = -1;
+    c->cab_len = r;
     if (!solo_cabecera)
         for (int i = 0; i < n && r < RESP_MAX; i++) c->resp[r++] = datos[i];
     c->resp_len = r;
@@ -699,8 +766,7 @@ static void armar_respuesta(conexion_t *c) {
         }
         if (tipo == NODO_ARCH) {
             uint32_t tam = 0; uint16_t perm = 0;
-            const char *datos = fs_datos_nodo(id, &tam, &perm);
-            if (!datos) {
+            if (fs_info_nodo(id, &tam, &perm) != 0) {
                 codigo = 404;
                 pagina_mensaje("404: no encontrado", "En el disco de ArgosOS no existe", ruta);
             } else if (!(perm & PERM_R)) {
@@ -714,7 +780,17 @@ static void armar_respuesta(conexion_t *c) {
                 w_cpy(nombre, ult, sizeof(nombre));
                 if (!nombre[0]) w_cpy(nombre, "index.html", sizeof(nombre));
                 mime = tipo_mime(nombre);
-                cuerpo_len = vga_a_utf8(datos, (int)tam, cuerpo, RESP_MAX - 512);
+                /* Mejora 6: solo la cabecera va al búfer; el archivo se
+                 * envía leyéndolo de TIC340FS por partes. */
+                uint32_t largo = utf8_de_archivo(id, tam, 0, 0, 0);
+                empaquetar(c, 200, mime, "", (int)largo, 1);
+                if (!head) {
+                    c->arch_id  = id;
+                    c->arch_tam = tam;
+                    c->resp_len = c->cab_len + (int)largo;
+                }
+                anotar(metodo, ruta, 200, head ? 0u : largo);
+                return;
             }
         }
     }
@@ -754,7 +830,7 @@ static const char ejemplo_html[] =
 "    </section>\n"
 "  </main>\n"
 "  <footer>Archivos: Prueba.html, estilos.css y script.js\n"
-"  (cada uno de máximo 4 KB en TIC340FS)</footer>\n"
+"  (cada uno de máximo 32 KB en TIC340FS)</footer>\n"
 "  <script src=\"script.js\"></script>\n"
 "</body>\n"
 "</html>\n";

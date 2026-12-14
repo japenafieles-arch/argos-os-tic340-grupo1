@@ -60,7 +60,7 @@ extern uint8_t     kcol_dato(void);
 
 static fs_item_t     exp_items[MAX_NODOS];
 static fs_find_hit_t find_hits[MAX_HITS_UI];
-static char          visor_buf[MAX_DATOS];
+static char          visor_buf[MAX_ARCHIVO];   /* Mejora 6: hasta 32 KB */
 
 static int u_slen(const char *s) { int n = 0; while (s[n]) n++; return n; }
 
@@ -477,7 +477,7 @@ void ui_explorador_archivos(void) {
         u_uint_str((uint32_t)usados, nstr);
         kvga_texto_en(51, 2, kcol_tenue(), "Espacio: ");
         kvga_texto_en(60, 2, kcol_ok(), nstr);
-        kvga_texto_en(60 + u_slen(nstr), 2, kcol_tenue(), "/128 (4KB)");
+        kvga_texto_en(60 + u_slen(nstr), 2, kcol_tenue(), "/128 (32KB)");
 
         if (fs_hay_cambios()) {
             kvga_texto_en(2, 3, kcol_aviso(), "Aviso: tienes cambios sin guardar (pulsa G para guardar en el disco).");
@@ -1400,7 +1400,7 @@ int ui_menu_principal(void) {
     aviso[0] = '\0';
 
     if (fs_fue_migrado_v1()) {
-        u_scpy(aviso, "Disco actualizado a TIC340FS v2 (128 nodos x 4KB). Pulsa 6 para guardar.", sizeof(aviso));
+        u_scpy(aviso, "Disco actualizado a TIC340FS v3 (archivos de hasta 32 KB). Pulsa 6 para guardar.", sizeof(aviso));
     }
 
     static const char * const titulos[9] = {
@@ -1420,7 +1420,7 @@ int ui_menu_principal(void) {
         "Crea una nueva carpeta o empieza un archivo de texto",
         "Calculadora, agenda, Pomodoro y Administrador de Tareas",
         "Diviértete con Snake, 2048 y Ahorcado (guarda récords)",
-        "Guarda tus archivos y ajustes en el disco (4 KB/archivo)",
+        "Guarda tus archivos y ajustes en el disco (32 KB/archivo)",
         "Cambia teclado, zona horaria, tema visual o red",
         "Terminal completa para comandos técnicos de TIC340",
         "Cierra tu sesión, reinicia o apaga con seguridad"
@@ -1483,7 +1483,7 @@ int ui_menu_principal(void) {
         kvga_texto_en(px + u_slen(ram_s), 21, kcol_tenue(), " MB | Archivos: ");
         px += u_slen(ram_s) + 16;
         kvga_texto_en(px, 21, kcol_dato(), u_s);
-        kvga_texto_en(px + u_slen(u_s), 21, kcol_tenue(), "/128 (4KB)");
+        kvga_texto_en(px + u_slen(u_s), 21, kcol_tenue(), "/128 (32KB)");
 
         if (aviso[0]) {
             barra_inferior(aviso, 1);

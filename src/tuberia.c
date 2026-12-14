@@ -22,6 +22,8 @@
  *   ultimas [n]         últimas n líneas (por defecto 10)           (tail)
  *   ordenar             ordena las líneas alfabéticamente           (sort)
  *   guardar <archivo>   guarda el resultado en un archivo           (> archivo)
+ *   agregar <archivo>   lo añade al final del archivo              (>> archivo)
+ *                       (Mejora 6: los archivos ya pueden pasar de 4 KB)
  */
 #include <stdint.h>
 #include "tuberia.h"
@@ -32,7 +34,7 @@ extern void kprint(const char *s);
 extern void kprint_dec(uint32_t v);
 extern void kset_color(uint8_t c);
 
-#define TUB_MAX      4096   /* capacidad de cada buffer (igual que un archivo) */
+#define TUB_MAX      16384  /* capacidad de cada buffer (Mejora 6: antes 4 KB) */
 #define TUB_ETAPAS   6      /* máximo de comandos unidos con "|" */
 #define TUB_LINEAS   200    /* máximo de líneas que puede ordenar "ordenar" */
 
@@ -188,11 +190,17 @@ static void filtro_ordenar(const char *in, int len) {
 }
 
 /* Guarda la entrada en un archivo. No deja nada en la salida salvo un aviso. */
-static void filtro_guardar(const char *in, int len, const char *nombre) {
-    static char contenido[MAX_DATOS];
-    int n = len < MAX_DATOS - 1 ? len : MAX_DATOS - 1;
-    for (int i = 0; i < n; i++) contenido[i] = in[i];
-    contenido[n] = '\0';
+static void filtro_guardar(const char *in, int len, const char *nombre, int al_final) {
+    static char contenido[MAX_ARCHIVO];
+    int previo = 0;
+    if (al_final) {                     /* agregar: primero lo que ya tenía */
+        previo = fs_leer_archivo_buf(nombre, contenido, MAX_ARCHIVO);
+        if (previo < 0) previo = 0;
+    }
+    int n = len < MAX_ARCHIVO - 1 - previo ? len : MAX_ARCHIVO - 1 - previo;
+    for (int i = 0; i < n; i++) contenido[previo + i] = in[i];
+    contenido[previo + n] = '\0';
+    n += previo;
     const char *err = 0;
     if (fs_guardar_silencioso(nombre, contenido, &err) == 0) {
         sal_agregar("Resultado guardado en '", 23);
@@ -227,13 +235,17 @@ static int aplicar_filtro(char *etapa, const char *in, int len) {
     else if (t_igual(etapa, "ordenar") || t_igual(etapa, "sort"))  filtro_ordenar(in, len);
     else if (t_igual(etapa, "guardar")) {
         if (!*arg) { sal_agregar("Uso: ... | guardar <archivo>\n", 30); return 0; }
-        filtro_guardar(in, len, arg);
+        filtro_guardar(in, len, arg, 0);
+    }
+    else if (t_igual(etapa, "agregar")) {
+        if (!*arg) { sal_agregar("Uso: ... | agregar <archivo>\n", 30); return 0; }
+        filtro_guardar(in, len, arg, 1);
     }
     else {
         kset_color(0x0C);
         kprint("Error: '"); kprint(etapa); kprint("' no es un filtro.\n");
         kset_color(0x07);
-        kprint("Filtros: buscar <txt>, contar, primeras [n], ultimas [n], ordenar, guardar <arch>\n");
+        kprint("Filtros: buscar <txt>, contar, primeras [n], ultimas [n], ordenar, guardar/agregar <arch>\n");
         return -1;
     }
     return 0;
@@ -307,7 +319,7 @@ void tuberia_ejecutar(const char *linea_in, void (*ejecutar)(const char *)) {
     if (tub_len > 0 && tub_salida[tub_len - 1] != '\n') kputc('\n');
     if (desbordado) {
         kset_color(0x0E);
-        kprint("(aviso: la salida pasó de 4 KB y se recortó)\n");
+        kprint("(aviso: la salida pasó de 16 KB y se recortó)\n");
         kset_color(0x07);
     }
 }

@@ -117,7 +117,7 @@ pasarela, y dice qué hacer. La pasarela elegida se guarda en `pasarela.cfg`
   convierte en texto de 78 columnas por pantallas de 20 líneas
   (`/web/search`, `/web/read`). Los enlaces aparecen como `[n]`.
 - Teclas: AvPág/RePág, L (abrir enlace n), B (volver), D (ir a dirección),
-  G (guardar el texto en un archivo de hasta 4 KB), ESC.
+  G (guardar el texto en un archivo de hasta 16 KB), ESC.
 - En Google Académico, la tecla **P** baja el PDF del artículo (enlace [PDF]
   de Scholar, OpenAlex, Crossref o `citation_pdf_url` de la página) y lo lee
   con el mismo lector. La pasarela usa `pypdf` para sacar el texto.
@@ -140,7 +140,7 @@ pasarela, y dice qué hacer. La pasarela elegida se guarda en `pasarela.cfg`
   (`servidor ejemplo` crea `Prueba.html`, `estilos.css` y `script.js`).
 - En Windows: `http://localhost:47880/Prueba.html` (lista de archivos:
   `http://localhost:47880/`). Tecla E: editar, luego F5 en el navegador.
-- Cada archivo puede tener hasta 4 KB; la página se reparte en varios archivos.
+- Cada archivo puede tener hasta 32 KB (Mejora 6).
 - Explicación completa con el código: [SERVIDOR_WEB.md](SERVIDOR_WEB.md).
 
 ## Mejoras basadas en las clases (diciembre 2026)
@@ -155,6 +155,7 @@ comentarios "Mejora N" para ubicarla.
 | 3. Guardado con bit sucio y autoguardado | 10 (bit D), 12 (archivos) | fs.c | `guardar`, `autoguardado` |
 | 4. Recordatorios en segundo plano con la IRQ0 | 13 y 14 (procesos, timer) | recordatorio.c, proc.c, reloj.c | `recordar 30s Hola` y `ps` |
 | 5. Tubería `\|` en la consola | 17 (pipes) | tuberia.c, kernel.c | `ls \| buscar txt \| contar` |
+| 6. Archivos de hasta 32 KB con bloques encadenados (FAT) | 12 (archivos: FAT vs inodo) | fs.c, fs.h, servidor_web.c, tuberia.c | `ayuda \| agregar a.txt` (varias veces), `stat a.txt`, `bloques a.txt` |
 
 ## Depuración antes de la entrega (14 dic 2026)
 

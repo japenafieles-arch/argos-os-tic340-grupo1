@@ -4,7 +4,16 @@
 
 #define MAX_NODOS 128
 #define MAX_NOMBRE 33
-#define MAX_DATOS 4096
+#define MAX_DATOS 4096   /* parte del archivo que vive dentro del nodo (igual que en v2) */
+
+/* Mejora 6 (Clase 12): archivos grandes con bloques encadenados (tipo FAT).
+ * Los primeros 4095 bytes de un archivo siguen dentro de su nodo; lo que
+ * pasa de ahí va a bloques de 512 bytes (1 bloque = 1 sector del disco)
+ * enlazados con una tabla FAT: FAT[5] = 8, FAT[8] = 9, FAT[9] = FIN. */
+#define FS_BLOQUE       512                       /* bytes por bloque */
+#define FS_NUM_BLOQUES  1024                      /* 1024 x 512 B = 512 KB extra */
+#define FS_EN_NODO      (MAX_DATOS - 1)           /* 4095 bytes caben en el nodo */
+#define MAX_ARCHIVO     32768                     /* tamaño máximo: 32 KB por archivo */
 
 #define NODO_LIBRE 0
 #define NODO_ARCH  1
@@ -104,11 +113,16 @@ void fs_cmd_autoguardado(const char *args);
 
 /* Módulo 11: servidor web (rutas completas desde la raíz) */
 int  fs_buscar_ruta(const char *ruta, int16_t *id_out, uint8_t *tipo_out);
-const char *fs_datos_nodo(int16_t id, uint32_t *tam, uint16_t *permisos);
+int  fs_info_nodo(int16_t id, uint32_t *tam, uint16_t *permisos);   /* 0 = es un archivo */
 int  fs_listar_hijos(int16_t padre, fs_item_t *out, int max_out);
 void fs_ruta_de_nodo(int16_t id, char *out, int max_len);
 int  fs_archivos_con_extension(const char *ext, int16_t *ids, int max_out);
 int16_t fs_dir_actual_id(void);
 int16_t fs_padre_de_nodo(int16_t id);
+
+/* Mejora 6: lectura por partes y estado de los bloques */
+int  fs_leer_nodo(int16_t id, uint32_t desde, char *out, int max);   /* bytes leídos */
+int  fs_bloques_libres(void);
+void fs_cmd_bloques(const char *nombre);                             /* comando: bloques <archivo> */
 
 #endif

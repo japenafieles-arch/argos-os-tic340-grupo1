@@ -327,12 +327,12 @@ static void hist_guardar(void) {
     num_hist++;
 }
 
-/* Guarda en un archivo el texto desde la pantalla actual (máx. ~4 KB por archivo) */
+/* Guarda en un archivo el texto desde la pantalla actual (máx. 16 KB; Mejora 6) */
 static void guardar_texto(char *aviso) {
     char nombre[33] = "pagina.txt";
     if (doc_tipo[0] == 'P') n_cpy(nombre, "documento.txt", sizeof(nombre));
-    if (!pedir_texto("Guardar el texto en un archivo (hasta 4 KB)", "Archivo: ", nombre, 32)) return;
-    static char buf[4096];
+    if (!pedir_texto("Guardar el texto en un archivo (hasta 16 KB)", "Archivo: ", nombre, 32)) return;
+    static char buf[16384];
     int p = 0;
     int orig = doc_pag, pant = doc_pag, cambio = 0;
     char id[12];

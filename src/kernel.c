@@ -837,7 +837,7 @@ static void cmd_sysinfo(void) {
 
     cursor_pos(X, 11);
     kset_color(COLOR_CELESTE); kprint("TIC340FS   : ");
-    kset_color(0x0F); kprint_dec((uint32_t)usados); kprint("/128 nodos (4KB/arch)");
+    kset_color(0x0F); kprint_dec((uint32_t)usados); kprint("/128 nodos (32KB/arch)");
     kset_color(0x07); kprint(" ("); kprint_dec((uint32_t)archs); kprint(" arch, ");
     kprint_dec((uint32_t)dirs); kprint(" dir, "); kprint_dec(bytes_fs); kprint(" B)");
 
@@ -1014,7 +1014,7 @@ void kernel_imprimir_prompt(void) {
 
 /* ==================== AUTOCOMPLETADO CON TAB ==================== */
 static const char * const lista_comandos[] = {
-    "2048", "agenda", "ahorcado", "apagar", "apps", "archivos", "autoguardado", "ayuda",
+    "2048", "agenda", "ahorcado", "apagar", "apps", "archivos", "autoguardado", "ayuda", "bloques",
     "buscar", "calc", "calculadora", "calendario", "cat", "cd", "chmod",
     "clear", "clip", "cp", "cronometro", "culebrita", "date", "df", "dns",
     "echo", "edit", "ejecutar", "find", "guardar", "help", "hora", "http",
@@ -1563,7 +1563,7 @@ static void mostrar_ayuda(void) {
     ayuda_linea("touch / write / cat", "Crea archivo, escribe texto o muestra su contenido");
     ayuda_linea("edit <archivo>", "Editor con contador de bytes y aviso de guardado");
     ayuda_linea("cp / mv <or> <dst>", "Copia archivos (cp) o renombra/mueve (mv)");
-    ayuda_linea("find / stat / df", "Busca texto, ficha de inodo (stat) o espacio (df)");
+    ayuda_linea("find/stat/df/bloques", "Busca, ficha de inodo, espacio y cadena FAT");
     ayuda_linea("chmod <modo> <nom>", "Cambia permisos (solo Administrador)");
     ayuda_linea("rma / rme <nombre>", "Elimina archivo (rma) o directorio vacío (rme)");
     ayuda_linea("save / autoguardado", "Guarda solo lo modificado; autoguardado [on|off|s]");
@@ -1929,6 +1929,7 @@ static void ejecutar_comando_simple(const char *linea_in) {
     else if (igual(cmd, "stat")) {
         if (requiere_arg(arg, "stat <archivo | dir>")) fs_stat(arg);
     }
+    else if (igual(cmd, "bloques")) fs_cmd_bloques(arg);   /* Mejora 6 */
     else if (igual(cmd, "df")) {
         fs_df();
     }

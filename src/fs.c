@@ -5,6 +5,7 @@
 #include "reloj.h"
 
 #define FS_VERSION_V2    2
+#define FS_VERSION_V3    3   /* Mejora 6: + FAT y bloques encadenados */
 #define FS_MAX_NODOS_V1  64
 #define FS_MAX_DATOS_V1  1024
 #define PREFS_MAGIC      0xA5
@@ -19,6 +20,12 @@ typedef struct {
     int8_t   pref_tz;
     uint8_t  pref_tema;
     uint8_t  pref_validas;
+    /* Mejora 6 (v3): dónde están la FAT y los bloques */
+    uint32_t num_bloques;
+    uint32_t tam_bloque;
+    uint32_t lba_fat;
+    uint32_t lba_bloques;
+    uint32_t checksum_bloques;
 } superbloque_t;
 
 typedef struct {
@@ -37,6 +44,7 @@ static int      fs_dirty = 0;
 static int      fs_disco_st = -1;
 static int      fs_migrado_v1 = 0;
 static uint32_t checksum_disco = 0;
+static uint32_t checksum_bloques_disco = 0;   /* Mejora 6 */
 static uint8_t  pref_kbd_mem = 0;
 static int8_t   pref_tz_mem = 0;
 static uint8_t  pref_tema_mem = 0;
@@ -57,6 +65,7 @@ static int      prefs_cargadas = 0;
 static uint8_t  nodo_sucio[MAX_NODOS];      /* 1 = cambió desde el último guardado */
 static uint32_t ult_nodos_escritos   = 0;   /* estadísticas del último guardado */
 static uint32_t ult_sectores_escritos = 0;
+static uint32_t ult_bloques_escritos = 0;   /* Mejora 6 */
 static int      autoguardado_on  = 1;       /* activado por defecto */
 static uint32_t autoguardado_seg = 60;      /* intervalo en segundos */
 static uint32_t t_ultimo_guardado = 0;      /* uptime (s) del último guardado */
@@ -68,8 +77,206 @@ static void marcar_sucio(int i) {
     fs_dirty = 1;
 }
 
-static char     edit_buf[MAX_DATOS];
+static char     edit_buf[MAX_ARCHIVO];
 static uint8_t  sec_buf[512];
+
+/* =====================================================================
+ * Mejora 6 (Clase 12: "Bloques: FAT vs inodo").
+ *
+ * Antes cada archivo vivía entero dentro de su nodo: datos[4096], así que
+ * nada podía pasar de 4 KB. Ahora un archivo se guarda así:
+ *
+ *   nodo (como antes)          bloques de 512 B encadenados con la FAT
+ *   +------------------+       +-----+     +-----+     +-----+
+ *   | primeros 4095 B  | ----> |  5  | --> |  8  | --> |  9  | --> FIN
+ *   +------------------+       +-----+     +-----+     +-----+
+ *   primer_bloque[nodo] = 5    FAT[5] = 8, FAT[8] = 9, FAT[9] = FIN
+ *
+ * Es la "FAT: una tabla con la cadena" de la clase. Igual que en la
+ * paginación, los bloques son de tamaño fijo y el último puede quedar a
+ * medias (fragmentación interna).
+ *
+ * Los discos viejos (v2) se siguen leyendo igual: su tabla de nodos no
+ * cambia de forma. Al guardar por primera vez se escriben también la FAT
+ * y los bloques, y el superbloque pasa a la versión 3.
+ * ===================================================================== */
+#define FAT_LIBRE       0xFFFFu   /* bloque sin usar */
+#define FAT_FIN         0xFFFEu   /* último bloque de una cadena */
+#define SIN_BLOQUE      0xFFFFu   /* el archivo no usa bloques extra */
+
+static uint16_t fat[FS_NUM_BLOQUES];               /* FAT[b] = siguiente bloque */
+static uint16_t primer_bloque[MAX_NODOS];          /* inicio de la cadena de cada nodo */
+static uint8_t  bloques[FS_NUM_BLOQUES][FS_BLOQUE];
+static uint8_t  bloque_sucio[FS_NUM_BLOQUES];      /* bit sucio, como en Mejora 3 */
+static int      fat_sucia = 0;
+
+/* En el disco: LBA 1 superbloque, LBA 2.. nodos, luego FAT y bloques */
+#define LBA_NODOS       2u
+#define SECTORES_NODOS  ((uint32_t)((sizeof(nodo_t) * MAX_NODOS + 511u) / 512u))
+#define LBA_FAT         1040u
+#define SECTORES_FAT    ((uint32_t)((sizeof(primer_bloque) + sizeof(fat) + 511u) / 512u))
+#define LBA_BLOQUES     (LBA_FAT + 8u)
+_Static_assert(LBA_NODOS + (sizeof(nodo_t) * MAX_NODOS + 511u) / 512u <= LBA_FAT,
+               "La tabla de nodos invade la zona de la FAT");
+_Static_assert((sizeof(uint16_t) * (MAX_NODOS + FS_NUM_BLOQUES) + 511u) / 512u <= 8u,
+               "La FAT no cabe en sus 8 sectores");
+
+static void fat_vaciar(void) {
+    for (int b = 0; b < FS_NUM_BLOQUES; b++) { fat[b] = FAT_LIBRE; bloque_sucio[b] = 0; }
+    for (int i = 0; i < MAX_NODOS; i++) primer_bloque[i] = SIN_BLOQUE;
+    fat_sucia = 0;
+}
+
+int fs_bloques_libres(void) {
+    int n = 0;
+    for (int b = 0; b < FS_NUM_BLOQUES; b++) if (fat[b] == FAT_LIBRE) n++;
+    return n;
+}
+
+/* Cuántos bloques usa la cadena de un nodo (recorriendo la FAT) */
+static int bloques_de(int i) {
+    int n = 0;
+    uint16_t b = primer_bloque[i];
+    while (b != SIN_BLOQUE && b < FS_NUM_BLOQUES && n <= FS_NUM_BLOQUES) {
+        n++;
+        if (fat[b] == FAT_FIN) break;
+        b = fat[b];
+    }
+    return n;
+}
+
+/* Bloques necesarios para un archivo de 'tam' bytes */
+static int bloques_para(uint32_t tam) {
+    if (tam <= FS_EN_NODO) return 0;
+    return (int)((tam - FS_EN_NODO + FS_BLOQUE - 1u) / FS_BLOQUE);
+}
+
+/* Devuelve la cadena de un nodo a la lista de bloques libres */
+static void liberar_cadena(int i) {
+    uint16_t b = primer_bloque[i];
+    int guarda = 0;
+    while (b != SIN_BLOQUE && b < FS_NUM_BLOQUES && guarda++ <= FS_NUM_BLOQUES) {
+        uint16_t sig = fat[b];
+        fat[b] = FAT_LIBRE;
+        bloque_sucio[b] = 1;
+        if (sig == FAT_FIN) break;
+        b = sig;
+    }
+    if (primer_bloque[i] != SIN_BLOQUE) fat_sucia = 1;
+    primer_bloque[i] = SIN_BLOQUE;
+}
+
+/* Borra un nodo y libera sus bloques */
+static void liberar_nodo(int i) {
+    liberar_cadena(i);
+    nodos[i].tipo = NODO_LIBRE;
+    nodos[i].padre = -1;
+    nodos[i].tam = 0;
+    marcar_sucio(i);
+}
+
+/* Lee 'max' bytes del archivo i desde la posición 'desde'. No pone '\0'. */
+static int leer_contenido(int i, uint32_t desde, char *out, int max) {
+    uint32_t tam = nodos[i].tam;
+    int n = 0;
+    if (max <= 0 || desde >= tam) return 0;
+    /* 1) parte que está dentro del nodo */
+    while (desde < FS_EN_NODO && desde < tam && n < max) out[n++] = nodos[i].datos[desde++];
+    if (n >= max || desde >= tam) return n;
+    /* 2) saltar los bloques anteriores a 'desde' siguiendo la cadena */
+    uint32_t pos = desde - FS_EN_NODO;
+    uint16_t b = primer_bloque[i];
+    for (uint32_t k = pos / FS_BLOQUE; k > 0 && b < FS_NUM_BLOQUES; k--)
+        b = (fat[b] == FAT_FIN) ? SIN_BLOQUE : fat[b];
+    uint32_t off = pos % FS_BLOQUE;
+    /* 3) copiar bloque por bloque */
+    while (b < FS_NUM_BLOQUES && desde < tam && n < max) {
+        out[n++] = (char)bloques[b][off++];
+        desde++;
+        if (off == FS_BLOQUE) {
+            off = 0;
+            b = (fat[b] == FAT_FIN) ? SIN_BLOQUE : fat[b];
+        }
+    }
+    return n;
+}
+
+/* Copia todo el archivo en 'out' (máx. max-1 bytes) y añade '\0' */
+static int leer_todo(int i, char *out, int max) {
+    if (max <= 0) return 0;
+    int n = leer_contenido(i, 0, out, max - 1);
+    out[n] = '\0';
+    return n;
+}
+
+/* Guarda 'len' bytes como el nuevo contenido del archivo i.
+ * Devuelve 0, o -1 si no hay bloques libres (el archivo no cambia). */
+static int escribir_contenido(int i, const char *src, uint32_t len, const char **err_out) {
+    if (len > MAX_ARCHIVO - 1u) {
+        if (err_out) *err_out = "El archivo pasa de 32 KB";
+        return -1;
+    }
+    int hacen_falta = bloques_para(len);
+    if (hacen_falta > fs_bloques_libres() + bloques_de(i)) {
+        if (err_out) *err_out = "Disco lleno: no quedan bloques libres";
+        return -1;
+    }
+    liberar_cadena(i);
+
+    uint32_t k = 0;
+    while (k < len && k < FS_EN_NODO) { nodos[i].datos[k] = src[k]; k++; }
+    nodos[i].datos[k] = '\0';
+
+    uint16_t anterior = SIN_BLOQUE;
+    int b = 0;
+    while (k < len) {
+        while (b < FS_NUM_BLOQUES && fat[b] != FAT_LIBRE) b++;   /* primer bloque libre */
+        if (b >= FS_NUM_BLOQUES) break;                          /* no pasa: se contó antes */
+        if (anterior == SIN_BLOQUE) primer_bloque[i] = (uint16_t)b;
+        else fat[anterior] = (uint16_t)b;
+        fat[b] = FAT_FIN;
+        for (int o = 0; o < FS_BLOQUE; o++) bloques[b][o] = (k < len) ? (uint8_t)src[k++] : 0;
+        bloque_sucio[b] = 1;
+        anterior = (uint16_t)b;
+    }
+    if (hacen_falta > 0) fat_sucia = 1;
+    nodos[i].tam = len;
+    marcar_sucio(i);
+    return 0;
+}
+
+/* ¿El contenido del archivo i es igual a buf? (para saber si hay cambios) */
+static int contenido_igual(int i, const char *buf, int len) {
+    if ((uint32_t)len != nodos[i].tam) return 0;
+    char trozo[256];
+    for (int pos = 0; pos < len; ) {
+        int n = leer_contenido(i, (uint32_t)pos, trozo, sizeof(trozo));
+        if (n <= 0) return 0;
+        for (int k = 0; k < n; k++) if (trozo[k] != buf[pos + k]) return 0;
+        pos += n;
+    }
+    return 1;
+}
+
+/* Búsqueda sin distinguir mayúsculas dentro de todo el archivo */
+static char busq_buf[MAX_ARCHIVO];
+static int contiene_ci(const char *texto, const char *patron);
+static int archivo_contiene(int i, const char *patron) {
+    leer_todo(i, busq_buf, sizeof(busq_buf));
+    return contiene_ci(busq_buf, patron);
+}
+
+/* Pone un texto como contenido de un archivo. Si el nodo se acababa de
+ * crear y no hay espacio, se borra para no dejar un archivo a medias. */
+static int poner_texto(int i, int era_nuevo, const char *texto, const char **err_out) {
+    uint32_t len = 0;
+    while (texto[len] && len < MAX_ARCHIVO - 1u) len++;
+    if (escribir_contenido(i, texto, len, err_out) != 0) {
+        if (era_nuevo) liberar_nodo(i);
+        return -1;
+    }
+    return 0;
+}
 
 extern void kprint(const char *str);
 extern void kputc(char c);
@@ -138,6 +345,20 @@ static uint32_t calc_checksum(void) {
     const uint8_t *p = (const uint8_t *)nodos;
     for (uint32_t i = 0; i < sizeof(nodos); i++) {
         sum = (sum * 31) + p[i];
+    }
+    return sum;
+}
+
+/* Mejora 6: suma de control de la FAT y de los bloques usados */
+static uint32_t calc_checksum_bloques(void) {
+    uint32_t sum = 0;
+    const uint8_t *p = (const uint8_t *)primer_bloque;
+    for (uint32_t i = 0; i < sizeof(primer_bloque); i++) sum = (sum * 31) + p[i];
+    p = (const uint8_t *)fat;
+    for (uint32_t i = 0; i < sizeof(fat); i++) sum = (sum * 31) + p[i];
+    for (int b = 0; b < FS_NUM_BLOQUES; b++) {
+        if (fat[b] == FAT_LIBRE) continue;          /* los libres no importan */
+        for (int k = 0; k < FS_BLOQUE; k++) sum = (sum * 31) + bloques[b][k];
     }
     return sum;
 }
@@ -274,7 +495,8 @@ static int fs_sanear_nodos(void) {
         if (n->tipo == NODO_ARCH) {
             if (n->datos[MAX_DATOS - 1] != '\0') { n->datos[MAX_DATOS - 1] = '\0'; malo = 1; }
             uint32_t largo = (uint32_t)slen(n->datos);
-            if (n->tam != largo) { n->tam = largo; malo = 1; }
+            /* Con bloques encadenados, el tamaño se revisa más abajo */
+            if (primer_bloque[i] == SIN_BLOQUE && n->tam != largo) { n->tam = largo; malo = 1; }
         } else if (n->tam != 0) {
             n->tam = 0;
             malo = 1;
@@ -299,6 +521,60 @@ static int fs_sanear_nodos(void) {
             corregidos++;
         }
     }
+    /* Tercera pasada (Mejora 6): revisar las cadenas de la FAT.
+     * Cada bloque debe pertenecer a UN solo archivo, la cadena debe
+     * terminar en FIN y su largo debe cuadrar con el tamaño del archivo. */
+    static uint8_t visto[FS_NUM_BLOQUES];
+    for (int b = 0; b < FS_NUM_BLOQUES; b++) visto[b] = 0;
+    for (int i = 0; i < MAX_NODOS; i++) {
+        if (primer_bloque[i] == SIN_BLOQUE) continue;
+        nodo_t *n = &nodos[i];
+        if (n->tipo != NODO_ARCH || slen(n->datos) < FS_EN_NODO) {
+            primer_bloque[i] = SIN_BLOQUE;                 /* cadena que no le toca */
+            if (n->tipo == NODO_ARCH) n->tam = (uint32_t)slen(n->datos);
+            corregidos++;
+            continue;
+        }
+        int cuenta = 0, malo = 0;
+        uint16_t b = primer_bloque[i], previo = SIN_BLOQUE;
+        while (1) {
+            if (b >= FS_NUM_BLOQUES || visto[b] || fat[b] == FAT_LIBRE) {
+                /* cadena rota: se corta en el último bloque bueno */
+                if (previo == SIN_BLOQUE) primer_bloque[i] = SIN_BLOQUE;
+                else fat[previo] = FAT_FIN;
+                malo = 1;
+                break;
+            }
+            visto[b] = 1;
+            cuenta++;
+            if (fat[b] == FAT_FIN) break;
+            previo = b;
+            b = fat[b];
+        }
+        uint32_t maximo = FS_EN_NODO + (uint32_t)cuenta * FS_BLOQUE;
+        if (n->tam > maximo) { n->tam = maximo; malo = 1; }
+        if (n->tam < FS_EN_NODO) { n->tam = FS_EN_NODO; malo = 1; }
+        /* Si sobran bloques al final de la cadena, se sueltan */
+        int necesarios = bloques_para(n->tam);
+        if (cuenta > necesarios) {
+            uint16_t c = primer_bloque[i];
+            for (int k = 1; k < necesarios; k++) c = fat[c];
+            uint16_t resto = (necesarios == 0) ? primer_bloque[i] : fat[c];
+            if (necesarios == 0) primer_bloque[i] = SIN_BLOQUE; else fat[c] = FAT_FIN;
+            while (resto < FS_NUM_BLOQUES) {
+                uint16_t sig = fat[resto];
+                visto[resto] = 0;
+                fat[resto] = FAT_LIBRE;
+                resto = (sig == FAT_FIN) ? SIN_BLOQUE : sig;
+            }
+            malo = 1;
+        }
+        if (malo) corregidos++;
+    }
+    /* Bloques marcados como usados que ningún archivo apunta: se liberan */
+    for (int b = 0; b < FS_NUM_BLOQUES; b++) {
+        if (fat[b] != FAT_LIBRE && !visto[b]) { fat[b] = FAT_LIBRE; corregidos++; }
+    }
     return corregidos;
 }
 
@@ -306,8 +582,11 @@ int fs_nodos_reparados_al_cargar(void) {
     return fs_nodos_reparados;
 }
 
+static int fs_es_v2 = 0;   /* Mejora 6: el disco aún no tiene FAT */
+
 static int fs_load(void) {
     fs_migrado_v1 = 0;
+    fs_es_v2 = 0;
     prefs_cargadas = 0;
     if (ata_read_sector(1, sec_buf) != 0) return -2;
     superbloque_t *sb = (superbloque_t *)sec_buf;
@@ -321,9 +600,17 @@ static int fs_load(void) {
         return fs_cargar_v1_migrado(sb->checksum);
     }
 
-    if (sb->version != FS_VERSION_V2 || sb->total_nodos != MAX_NODOS || sb->max_datos != MAX_DATOS) {
+    if ((sb->version != FS_VERSION_V2 && sb->version != FS_VERSION_V3) ||
+        sb->total_nodos != MAX_NODOS || sb->max_datos != MAX_DATOS) {
         return -1;
     }
+    /* Mejora 6: un disco v3 debe tener la FAT donde la buscamos */
+    int es_v3 = (sb->version == FS_VERSION_V3);
+    if (es_v3 && (sb->num_bloques != FS_NUM_BLOQUES || sb->tam_bloque != FS_BLOQUE ||
+                  sb->lba_fat != LBA_FAT || sb->lba_bloques != LBA_BLOQUES)) {
+        return -1;
+    }
+    uint32_t esperada_bloques = sb->checksum_bloques;
 
     uint32_t esperada = sb->checksum;
     uint8_t p_kbd = sb->pref_kbd;
@@ -343,7 +630,30 @@ static int fs_load(void) {
             dest[offset + b] = sec_buf[b];
         }
     }
-    int suma_ok = (calc_checksum() == esperada);
+
+    /* Mejora 6: leer la FAT y solo los bloques que están en uso */
+    int bloques_ok = 1;
+    if (es_v3) {
+        uint8_t *fdest = (uint8_t *)primer_bloque;          /* primer_bloque y luego fat */
+        uint32_t ftotal = sizeof(primer_bloque) + sizeof(fat);
+        for (uint32_t s = 0; s < SECTORES_FAT; s++) {
+            if (ata_read_sector(LBA_FAT + s, sec_buf) != 0) return -1;
+            for (uint32_t b = 0; b < 512u && s * 512u + b < ftotal; b++) {
+                uint32_t pos = s * 512u + b;
+                if (pos < sizeof(primer_bloque)) fdest[pos] = sec_buf[b];
+                else ((uint8_t *)fat)[pos - sizeof(primer_bloque)] = sec_buf[b];
+            }
+        }
+        for (int b = 0; b < FS_NUM_BLOQUES; b++) {
+            if (fat[b] == FAT_LIBRE) continue;
+            if (ata_read_sector(LBA_BLOQUES + (uint32_t)b, bloques[b]) != 0) return -1;
+        }
+        bloques_ok = (calc_checksum_bloques() == esperada_bloques);
+    } else {
+        fs_es_v2 = 1;              /* se pasará a v3 en el próximo guardado */
+    }
+
+    int suma_ok = (calc_checksum() == esperada) && bloques_ok;
     int reparados = fs_sanear_nodos();
     if (!suma_ok) {
         /* Antes: cualquier diferencia en la suma de control borraba TODOS
@@ -359,6 +669,7 @@ static int fs_load(void) {
     }
 
     checksum_disco = esperada;
+    checksum_bloques_disco = esperada_bloques;
     if (p_val == PREFS_MAGIC) {
         pref_kbd_mem = (p_kbd <= 2) ? p_kbd : 0;
         pref_tz_mem  = (p_tz >= -12 && p_tz <= 12) ? p_tz : 0;
@@ -376,12 +687,16 @@ int fs_init(void) {
         nodos[i].permisos = 0;
     }
     fs_nodos_reparados = 0;
+    fat_vaciar();                                            /* Mejora 6 */
     int r = fs_load();
     fs_disco_st = r;
     fs_dirty = (fs_migrado_v1 || r == -3) ? 1 : 0;
     for (int i = 0; i < MAX_NODOS; i++) nodo_sucio[i] = 0;   /* Mejora 3 */
+    for (int b = 0; b < FS_NUM_BLOQUES; b++) bloque_sucio[b] = 0;
+    fat_sucia = 0;
     if (r != 0 && r != -3) {
         for (int i = 0; i < MAX_NODOS; i++) nodos[i].tipo = NODO_LIBRE;
+        fat_vaciar();
     }
     return r;
 }
@@ -541,9 +856,11 @@ int fs_write(const char *nombre, const char *contenido) {
         kprint("Permiso denegado: archivo sin permiso de escritura (w).\n");
         return -1;
     }
-    scpy(nodos[i].datos, contenido, MAX_DATOS);
-    nodos[i].tam = (uint32_t)slen(nodos[i].datos);
-    marcar_sucio(i);
+    const char *err = 0;
+    if (escribir_contenido(i, contenido, (uint32_t)slen(contenido), &err) != 0) {
+        kprint("Error: "); kprint(err); kprint(".\n");
+        return -1;
+    }
     return 0;
 }
 
@@ -557,7 +874,15 @@ int fs_cat(const char *nombre) {
         kprint("Permiso denegado: archivo sin permiso de lectura (r).\n");
         return -1;
     }
-    kprint(nodos[i].datos);
+    /* Mejora 6: se imprime por trozos (el archivo puede pasar de 4 KB) */
+    char trozo[257];
+    for (uint32_t pos = 0; pos < nodos[i].tam; ) {
+        int n = leer_contenido(i, pos, trozo, 256);
+        if (n <= 0) break;
+        trozo[n] = '\0';
+        kprint(trozo);
+        pos += (uint32_t)n;
+    }
     kprint("\n");
     return 0;
 }
@@ -631,7 +956,9 @@ int fs_copiar_a_clip(const char *nombre) {
         kprint("El archivo está vacío (portapapeles vaciado).\n");
         return 0;
     }
-    clip_copiar(nodos[i].datos, n);
+    if (n > MAX_ARCHIVO - 1) n = MAX_ARCHIVO - 1;
+    n = leer_contenido(i, 0, edit_buf, n);
+    clip_copiar(edit_buf, n);
     kprint("Copiados "); kprint_dec((uint32_t)n);
     kprint(" bytes de '"); kprint(nombre); kprint("' al portapapeles (usa Ctrl+V).\n");
     return 0;
@@ -659,8 +986,7 @@ int fs_edit(const char *nombre) {
         return -1;
     }
 
-    scpy(edit_buf, nodos[i].datos, MAX_DATOS);
-    int len = slen(edit_buf);
+    int len = leer_todo(i, edit_buf, MAX_ARCHIVO);   /* Mejora 6: hasta 32 KB */
     int cur = len;
     int sel_ini = -1;
     int scroll_row = 0;
@@ -672,8 +998,8 @@ int fs_edit(const char *nombre) {
     while (1) {
         int sa = 0, sb = 0;
         edit_sel_rango(cur, sel_ini, &sa, &sb);
-        mod = recien_creado || (scmp(edit_buf, nodos[i].datos) != 0);
-        krender_editor_doc(nombre, edit_buf, len, cur, sa, sb, MAX_DATOS - 1, mod, &scroll_row, aviso);
+        mod = recien_creado || !contenido_igual(i, edit_buf, len);
+        krender_editor_doc(nombre, edit_buf, len, cur, sa, sb, MAX_ARCHIVO - 1, mod, &scroll_row, aviso);
         aviso = "";
 
         int k = teclado_getkey();
@@ -766,7 +1092,7 @@ int fs_edit(const char *nombre) {
             const char *cl = clip_obtener();
             int clen = clip_largo();
             int pegados = 0;
-            for (int m = 0; m < clen && len < MAX_DATOS - 1; m++) {
+            for (int m = 0; m < clen && len < MAX_ARCHIVO - 1; m++) {
                 uint8_t ch = (uint8_t)cl[m];
                 if (ch == '\r') continue;
                 if (ch < 32 && ch != '\n') continue;
@@ -793,19 +1119,19 @@ int fs_edit(const char *nombre) {
             }
         } else if (k == KEY_TAB) {
             edit_borrar_sel(edit_buf, &len, &cur, &sel_ini);
-            for (int s = 0; s < 2 && len < MAX_DATOS - 1; s++) {
+            for (int s = 0; s < 2 && len < MAX_ARCHIVO - 1; s++) {
                 for (int j = len; j >= cur; j--) edit_buf[j + 1] = edit_buf[j];
                 edit_buf[cur++] = ' ';
                 len++;
             }
         } else if (k == KEY_ENTER || (k >= 32 && k < 0x100)) {
             edit_borrar_sel(edit_buf, &len, &cur, &sel_ini);
-            if (len < MAX_DATOS - 1) {
+            if (len < MAX_ARCHIVO - 1) {
                 for (int j = len; j >= cur; j--) edit_buf[j + 1] = edit_buf[j];
                 edit_buf[cur++] = (char)k;
                 len++;
             } else {
-                aviso = "Límite máximo alcanzado (4095 bytes)";
+                aviso = "Límite máximo alcanzado (32 KB por archivo)";
             }
         }
     }
@@ -816,9 +1142,13 @@ int fs_edit(const char *nombre) {
         kprint(nombre);
         kprint("'.\n");
     } else if (guardar) {
-        scpy(nodos[i].datos, edit_buf, MAX_DATOS);
-        nodos[i].tam = (uint32_t)slen(nodos[i].datos);
-        marcar_sucio(i);
+        const char *err = 0;
+        if (escribir_contenido(i, edit_buf, (uint32_t)len, &err) != 0) {
+            /* Sin bloques libres: se avisa y el archivo queda como estaba */
+            if (recien_creado) liberar_nodo(i);
+            kprint("Error: "); kprint(err); kprint(". No se guardó '"); kprint(nombre); kprint("'.\n");
+            return -1;
+        }
         audit_registrar(LOG_INFO, kernel_usuario_corto(), "EDITAR", nombre);
         kprint("Archivo '");
         kprint(nombre);
@@ -833,9 +1163,7 @@ int fs_edit(const char *nombre) {
              * este archivo y nunca se borraba de allí: la suma de control
              * del superbloque dejaba de coincidir y en el siguiente
              * arranque se perdían TODOS los archivos. */
-            nodos[i].tipo = NODO_LIBRE;
-            nodos[i].padre = -1;
-            marcar_sucio(i);
+            liberar_nodo(i);
         }
         kprint("Cambios descartados en '");
         kprint(nombre);
@@ -958,6 +1286,10 @@ int fs_cp(const char *origen, const char *destino) {
             return -1;
         }
     } else {
+        if (bloques_para(nodos[src].tam) > fs_bloques_libres()) {
+            kprint("Error: disco lleno, no quedan bloques libres para la copia.\n");
+            return -1;
+        }
         dst = nodo_libre();
         if (dst == -1) {
             kprint("Error: no quedan nodos libres (máximo 128).\n");
@@ -967,11 +1299,18 @@ int fs_cp(const char *origen, const char *destino) {
         nodos[dst].padre = dir_dest;
         nodos[dst].permisos = nodos[src].permisos;
         scpy(nodos[dst].nombre, nombre_final, MAX_NOMBRE);
+        nodos[dst].tam = 0;
+        nodos[dst].datos[0] = '\0';
+        primer_bloque[dst] = SIN_BLOQUE;
     }
 
-    scpy(nodos[dst].datos, nodos[src].datos, MAX_DATOS);
-    nodos[dst].tam = nodos[src].tam;
-    marcar_sucio(dst);
+    /* Mejora 6: se copia todo el contenido (nodo + bloques) */
+    int largo = leer_contenido(src, 0, edit_buf, MAX_ARCHIVO - 1);
+    const char *err = 0;
+    if (escribir_contenido(dst, edit_buf, (uint32_t)largo, &err) != 0) {
+        kprint("Error: "); kprint(err); kprint(".\n");
+        return -1;
+    }
 
     kprint("Copiado: ");
     imprimir_ruta_nodo((int16_t)src);
@@ -1074,7 +1413,7 @@ static void find_rec(int16_t padre, const char *patron, int *total) {
         }
 
         if (nodos[i].tipo == NODO_ARCH && (nodos[i].permisos & PERM_R)) {
-            if (contiene_ci(nodos[i].datos, patron)) {
+            if (archivo_contiene(i, patron)) {
                 (*total)++;
                 kset_color(0x0E);
                 kprint("  [CONTENIDO] ");
@@ -1154,7 +1493,16 @@ int fs_stat(const char *nombre) {
     if (nd->tipo == NODO_ARCH) {
         kset_color(0x0B); kprint("  Tamaño   : ");
         kset_color(0x0F); kprint_dec(nd->tam);
-        kset_color(0x07); kprint(" / "); kprint_dec(MAX_DATOS); kprint(" bytes\n");
+        kset_color(0x07); kprint(" / "); kprint_dec(MAX_ARCHIVO - 1); kprint(" bytes\n");
+        /* Mejora 6: dónde están sus datos */
+        int nb = bloques_de(idx);
+        kset_color(0x0B); kprint("  Bloques  : ");
+        kset_color(0x07);
+        if (nb == 0) kprint("ninguno (cabe dentro del nodo)\n");
+        else {
+            kprint_dec((uint32_t)nb); kprint(" de 512 B encadenados con la FAT (usa 'bloques ");
+            kprint(nd->nombre); kprint("')\n");
+        }
     } else {
         int hijos = 0;
         for (int j = 0; j < MAX_NODOS; j++)
@@ -1180,8 +1528,11 @@ void fs_df(void) {
     fs_contar_nodos(&usados, &archs, &dirs, &bytes_usados);
     int libres = MAX_NODOS - usados;
     int pct_nodos = (usados * 100) / MAX_NODOS;
-    uint32_t cap_datos = MAX_NODOS * MAX_DATOS;
+    /* Mejora 6: capacidad = lo que cabe en los nodos + los bloques */
+    uint32_t cap_datos = MAX_NODOS * FS_EN_NODO + FS_NUM_BLOQUES * FS_BLOQUE;
     uint32_t pct_datos = (bytes_usados * 100) / cap_datos;
+    int bl_libres = fs_bloques_libres();
+    int bl_usados = FS_NUM_BLOQUES - bl_libres;
     uint32_t sectores_tabla = ((uint32_t)sizeof(nodos) + 511u) / 512u;
 
     kset_color(0x0D);
@@ -1207,10 +1558,19 @@ void fs_df(void) {
     kset_color(0x07); kprint(" / "); kprint_dec(cap_datos);
     kprint(" bytes ("); kprint_dec(pct_datos); kprint("%)\n");
 
+    kset_color(0x0B); kprint("  Bloques  : ");
+    kset_color(0x0F); kprint_dec((uint32_t)bl_usados);
+    kset_color(0x07); kprint(" / "); kprint_dec(FS_NUM_BLOQUES);
+    kprint(" usados de 512 B  |  libres: "); kset_color(0x0A); kprint_dec((uint32_t)bl_libres);
+    kset_color(0x07); kprint("\n");
+
     kset_color(0x0B); kprint("  Disco ATA: ");
     kset_color(0x07); kprint("Superbloque LBA 1 + ");
     kprint_dec(sectores_tabla); kprint(" sectores de nodos (LBA 2..");
     kprint_dec(1 + sectores_tabla); kprint(")\n");
+    kprint("             FAT en LBA "); kprint_dec(LBA_FAT); kprint("..");
+    kprint_dec(LBA_FAT + SECTORES_FAT - 1u); kprint("  |  bloques en LBA ");
+    kprint_dec(LBA_BLOQUES); kprint(".."); kprint_dec(LBA_BLOQUES + FS_NUM_BLOQUES - 1u); kprint("\n");
 
     kset_color(0x0B); kprint("  Estado   : ");
     if (fs_disco_st == -2) {
@@ -1327,9 +1687,7 @@ int fs_rma(const char *nombre) {
         kprint("Permiso denegado: archivo protegido sin permiso de escritura (w).\n");
         return -1;
     }
-    nodos[i].tipo = NODO_LIBRE;
-    nodos[i].padre = -1;
-    marcar_sucio(i);
+    liberar_nodo(i);   /* Mejora 6: también devuelve sus bloques */
     audit_registrar(LOG_WARN, kernel_usuario_corto(), "ELIM_ARCH", nombre);
     kprint("Archivo '");
     kprint(nombre);
@@ -1361,9 +1719,7 @@ int fs_rme(const char *nombre) {
             return -1;
         }
     }
-    nodos[i].tipo = NODO_LIBRE;
-    nodos[i].padre = -1;
-    marcar_sucio(i);
+    liberar_nodo(i);   /* Mejora 6: también devuelve sus bloques */
     audit_registrar(LOG_WARN, kernel_usuario_corto(), "ELIM_DIR", nombre);
     kprint("Directorio '");
     kprint(nombre);
@@ -1371,12 +1727,12 @@ int fs_rme(const char *nombre) {
     return 0;
 }
 
-static void llenar_superbloque_v2(uint32_t cksum) {
+static void llenar_superbloque_v3(uint32_t cksum, uint32_t cksum_bloques) {
     for (int i = 0; i < 512; i++) sec_buf[i] = 0;
     superbloque_t *sb = (superbloque_t *)sec_buf;
     const char *magic = "TIC340FS";
     for (int i = 0; i < 8; i++) sb->firma[i] = magic[i];
-    sb->version      = FS_VERSION_V2;
+    sb->version      = FS_VERSION_V3;
     sb->total_nodos  = MAX_NODOS;
     sb->checksum     = cksum;
     sb->max_datos    = MAX_DATOS;
@@ -1384,6 +1740,26 @@ static void llenar_superbloque_v2(uint32_t cksum) {
     sb->pref_tz      = pref_tz_mem;
     sb->pref_tema    = pref_tema_mem;
     sb->pref_validas = PREFS_MAGIC;
+    sb->num_bloques  = FS_NUM_BLOQUES;
+    sb->tam_bloque   = FS_BLOQUE;
+    sb->lba_fat      = LBA_FAT;
+    sb->lba_bloques  = LBA_BLOQUES;
+    sb->checksum_bloques = cksum_bloques;
+}
+
+/* Mejora 6: escribe los sectores de la FAT (primer_bloque + fat) */
+static int escribir_fat(void) {
+    uint32_t total = sizeof(primer_bloque) + sizeof(fat);
+    for (uint32_t s = 0; s < SECTORES_FAT; s++) {
+        for (uint32_t b = 0; b < 512u; b++) {
+            uint32_t pos = s * 512u + b;
+            if (pos < sizeof(primer_bloque)) sec_buf[b] = ((const uint8_t *)primer_bloque)[pos];
+            else if (pos < total) sec_buf[b] = ((const uint8_t *)fat)[pos - sizeof(primer_bloque)];
+            else sec_buf[b] = 0;
+        }
+        if (ata_write_sector_raw(LBA_FAT + s, sec_buf) != 0) return -1;
+    }
+    return 0;
 }
 
 /* Escribe en disco un sector de la tabla de nodos (sector s, LBA 2 + s). */
@@ -1402,10 +1778,12 @@ static int escribir_sector_nodos(uint32_t s) {
  * nodos sucios (Mejora 3). Si no (disco nuevo o migrado), escribe todo. */
 static int escribir_fs_completo(const char **err_out) {
     uint32_t cksum = calc_checksum();
+    uint32_t cksum_bloques = calc_checksum_bloques();
     uint32_t total = sizeof(nodos);
     uint32_t sectores = (total + 511u) / 512u;
-    int disco_al_dia = (fs_disco_st == 0 && !fs_migrado_v1);
+    int disco_al_dia = (fs_disco_st == 0 && !fs_migrado_v1 && !fs_es_v2);
     uint32_t escritos = 0, nodos_esc = 0;
+    ult_bloques_escritos = 0;
 
     /* Escribir primero la tabla de nodos y por ultimo el superbloque (actualizacion mas segura) */
     if (!disco_al_dia) {
@@ -1440,13 +1818,37 @@ static int escribir_fs_completo(const char **err_out) {
         }
     }
 
-    llenar_superbloque_v2(cksum);
+    /* Mejora 6: FAT y bloques. Si el disco no estaba al día se escribe la
+     * FAT entera y todos los bloques en uso; si no, solo lo que cambió. */
+    if (!disco_al_dia || fat_sucia) {
+        if (escribir_fat() != 0) {
+            if (err_out) *err_out = "Error escribiendo la FAT en disco ATA";
+            return -1;
+        }
+        escritos += SECTORES_FAT;
+    }
+    for (int b = 0; b < FS_NUM_BLOQUES; b++) {
+        if (fat[b] == FAT_LIBRE) continue;                 /* bloque libre: no importa */
+        if (disco_al_dia && !bloque_sucio[b]) continue;
+        if (ata_write_sector_raw(LBA_BLOQUES + (uint32_t)b, bloques[b]) != 0) {
+            if (err_out) *err_out = "Error escribiendo bloques en disco ATA";
+            return -1;
+        }
+        escritos++;
+        ult_bloques_escritos++;
+    }
+
+    llenar_superbloque_v3(cksum, cksum_bloques);
     if (ata_write_sector_raw(1u, sec_buf) != 0 || ata_flush() != 0) {
         if (err_out) *err_out = "Error escribiendo superbloque en disco ATA";
         return -1;
     }
 
     for (int i = 0; i < MAX_NODOS; i++) nodo_sucio[i] = 0;   /* todo limpio */
+    for (int b = 0; b < FS_NUM_BLOQUES; b++) bloque_sucio[b] = 0;
+    fat_sucia = 0;
+    fs_es_v2 = 0;
+    checksum_bloques_disco = cksum_bloques;
     ult_nodos_escritos = nodos_esc;
     ult_sectores_escritos = escritos + 1u;                    /* + superbloque */
     t_ultimo_guardado = reloj_uptime_seg();
@@ -1458,6 +1860,12 @@ static int escribir_fs_completo(const char **err_out) {
     fs_dirty = 0;
     prefs_cargadas = 1;
     return 0;
+}
+
+/* Sectores que escribiría un guardado completo: superbloque + nodos +
+ * FAT + bloques en uso (Mejora 6) */
+static uint32_t sectores_posibles(void) {
+    return 1u + SECTORES_NODOS + SECTORES_FAT + (uint32_t)(FS_NUM_BLOQUES - fs_bloques_libres());
 }
 
 /* Mejora 3: lo llama teclado_getkey() mientras espera una tecla.
@@ -1495,7 +1903,7 @@ void fs_cmd_autoguardado(const char *args) {
     }
     int sucios = 0;
     for (int i = 0; i < MAX_NODOS; i++) if (nodo_sucio[i]) sucios++;
-    uint32_t total_sec = ((uint32_t)sizeof(nodos) + 511u) / 512u + 1u;
+    uint32_t total_sec = sectores_posibles();
 
     kset_color(0x0D); kprint("=== Guardado inteligente (bit sucio) ===\n");
     kset_color(0x0B); kprint("  Autoguardado      : ");
@@ -1522,11 +1930,12 @@ int fs_save(void) {
         kprint("Error: "); kprint(err ? err : "fallo al escribir en disco ATA"); kprint(".\n");
         return -1;
     }
-    audit_registrar(LOG_OK, kernel_usuario_corto(), "SAVE_ATA", "TIC340FS v2 persistido en disco");
+    audit_registrar(LOG_OK, kernel_usuario_corto(), "SAVE_ATA", "TIC340FS v3 persistido en disco");
     kprint("Guardado en disco: ");
-    kprint_dec(ult_nodos_escritos); kprint(" nodo(s) con cambios, ");
+    kprint_dec(ult_nodos_escritos); kprint(" nodo(s) y ");
+    kprint_dec(ult_bloques_escritos); kprint(" bloque(s) con cambios, ");
     kprint_dec(ult_sectores_escritos); kprint(" de ");
-    kprint_dec(((uint32_t)sizeof(nodos) + 511u) / 512u + 1u); kprint(" sectores escritos.\n");
+    kprint_dec(sectores_posibles()); kprint(" sectores escritos.\n");
     return 0;
 }
 
@@ -1556,6 +1965,7 @@ int fs_guardar_silencioso(const char *nombre, const char *contenido, const char 
         return -1;
     }
     int idx = buscar(nombre, dir_actual);
+    int nuevo = 0;
     if (idx != -1) {
         if (nodos[idx].tipo != NODO_ARCH) {
             if (err_out) *err_out = "Ya existe un directorio con ese nombre";
@@ -1575,10 +1985,11 @@ int fs_guardar_silencioso(const char *nombre, const char *contenido, const char 
         nodos[idx].padre = dir_actual;
         nodos[idx].permisos = 0644;
         scpy(nodos[idx].nombre, nombre, MAX_NOMBRE);
+        nodos[idx].tam = 0;
+        nodos[idx].datos[0] = '\0';
+        nuevo = 1;
     }
-    scpy(nodos[idx].datos, contenido, MAX_DATOS);
-    nodos[idx].tam = (uint32_t)slen(nodos[idx].datos);
-    marcar_sucio(idx);
+    if (poner_texto(idx, nuevo, contenido, err_out) != 0) return -1;
     audit_registrar(LOG_OK, kernel_usuario_corto(), "SCHOLAR_SAVE", nombre);
     return 0;
 }
@@ -1636,8 +2047,7 @@ int fs_leer_archivo_buf(const char *nombre, char *out, int max_len) {
     int i = buscar(nombre, dir_actual);
     if (i == -1 || nodos[i].tipo != NODO_ARCH) return -1;
     if (!(nodos[i].permisos & PERM_R)) return -2;
-    scpy(out, nodos[i].datos, max_len);
-    return (int)nodos[i].tam;
+    return leer_todo(i, out, max_len);   /* Mejora 6: nodo + bloques */
 }
 
 int fs_mkdir_silencioso(const char *nombre, const char **err_out) {
@@ -1714,9 +2124,7 @@ int fs_eliminar_silencioso(const char *nombre, const char **err_out) {
     } else {
         audit_registrar(LOG_WARN, kernel_usuario_corto(), "ELIM_ARCH", nombre);
     }
-    nodos[i].tipo = NODO_LIBRE;
-    nodos[i].padre = -1;
-    marcar_sucio(i);
+    liberar_nodo(i);   /* Mejora 6: también devuelve sus bloques */
     return 0;
 }
 
@@ -1734,7 +2142,7 @@ int fs_save_silencioso(const char **err_out) {
         return -1;
     }
     if (escribir_fs_completo(err_out) != 0) return -1;
-    audit_registrar(LOG_OK, kernel_usuario_corto(), "SAVE_ATA", "TIC340FS v2 persistido en disco");
+    audit_registrar(LOG_OK, kernel_usuario_corto(), "SAVE_ATA", "TIC340FS v3 persistido en disco");
     return 0;
 }
 
@@ -1864,6 +2272,10 @@ int fs_copiar_silencioso(const char *origen, const char *destino, const char **e
             return -1;
         }
     } else {
+        if (bloques_para(nodos[src].tam) > fs_bloques_libres()) {
+            if (err_out) *err_out = "Disco lleno: no quedan bloques libres";
+            return -1;
+        }
         dst = nodo_libre();
         if (dst == -1) {
             if (err_out) *err_out = "Espacio lleno (128/128 nodos)";
@@ -1873,10 +2285,12 @@ int fs_copiar_silencioso(const char *origen, const char *destino, const char **e
         nodos[dst].padre = dir_dest;
         nodos[dst].permisos = nodos[src].permisos;
         scpy(nodos[dst].nombre, nombre_final, MAX_NOMBRE);
+        nodos[dst].tam = 0;
+        nodos[dst].datos[0] = '\0';
     }
-    scpy(nodos[dst].datos, nodos[src].datos, MAX_DATOS);
-    nodos[dst].tam = nodos[src].tam;
-    marcar_sucio(dst);
+    /* Mejora 6: copiar nodo + bloques */
+    int largo = leer_contenido(src, 0, edit_buf, MAX_ARCHIVO - 1);
+    if (escribir_contenido(dst, edit_buf, (uint32_t)largo, err_out) != 0) return -1;
     audit_registrar(LOG_INFO, kernel_usuario_corto(), "COPIAR", nombre_final);
     return 0;
 }
@@ -1944,7 +2358,7 @@ static void find_hits_rec(int16_t padre, const char *patron, fs_find_hit_t *out,
 
         int hit_nom = contiene_ci(nodos[i].nombre, patron);
         int hit_cnt = (!hit_nom && nodos[i].tipo == NODO_ARCH &&
-                       (nodos[i].permisos & PERM_R) && contiene_ci(nodos[i].datos, patron));
+                       (nodos[i].permisos & PERM_R) && archivo_contiene(i, patron));
 
         if (hit_nom || hit_cnt) {
             fs_find_hit_t *h = &out[*cnt];
@@ -1990,8 +2404,8 @@ int fs_guardar_prefs(uint8_t kbd, int8_t tz, uint8_t tema) {
     prefs_cargadas = 1;
 
     /* Si ya hay un disco formateado en v2, persistir LBA 1 al instante sin tocar los datos */
-    if (fs_disco_st == 0 && !fs_migrado_v1) {
-        llenar_superbloque_v2(checksum_disco);
+    if (fs_disco_st == 0 && !fs_migrado_v1 && !fs_es_v2) {
+        llenar_superbloque_v3(checksum_disco, checksum_bloques_disco);
         if (ata_write_sector(1u, sec_buf) == 0) return 0;
         return -1;
     }
@@ -2002,8 +2416,7 @@ int fs_leer_raiz_archivo(const char *nombre, char *out, int max_len) {
     int i = buscar(nombre, -1);
     if (i == -1 || nodos[i].tipo != NODO_ARCH) return -1;
     if (!(nodos[i].permisos & PERM_R)) return -2;
-    scpy(out, nodos[i].datos, max_len);
-    return (int)nodos[i].tam;
+    return leer_todo(i, out, max_len);   /* Mejora 6: nodo + bloques */
 }
 
 int fs_guardar_raiz_archivo(const char *nombre, const char *contenido, const char **err_out) {
@@ -2014,6 +2427,7 @@ int fs_guardar_raiz_archivo(const char *nombre, const char *contenido, const cha
     }
     if (!validar_nombre_sil(nombre, err_out)) return -1;
     int idx = buscar(nombre, -1);
+    int nuevo = 0;
     if (idx != -1) {
         if (nodos[idx].tipo != NODO_ARCH) {
             if (err_out) *err_out = "Existe una carpeta con ese nombre en la raíz";
@@ -2033,11 +2447,11 @@ int fs_guardar_raiz_archivo(const char *nombre, const char *contenido, const cha
         nodos[idx].padre = -1;
         nodos[idx].permisos = 0644;
         scpy(nodos[idx].nombre, nombre, MAX_NOMBRE);
+        nodos[idx].tam = 0;
+        nodos[idx].datos[0] = '\0';
+        nuevo = 1;
     }
-    scpy(nodos[idx].datos, contenido, MAX_DATOS);
-    nodos[idx].tam = (uint32_t)slen(nodos[idx].datos);
-    marcar_sucio(idx);
-    return 0;
+    return poner_texto(idx, nuevo, contenido, err_out);
 }
 
 /* ==================== Módulo 11: acceso para el servidor web ====================
@@ -2078,11 +2492,89 @@ int fs_buscar_ruta(const char *ruta, int16_t *id_out, uint8_t *tipo_out) {
 }
 
 /* Datos de un archivo (solo lectura). Devuelve NULL si el id no es archivo. */
-const char *fs_datos_nodo(int16_t id, uint32_t *tam, uint16_t *permisos) {
-    if (id < 0 || id >= MAX_NODOS || nodos[id].tipo != NODO_ARCH) return 0;
+int fs_info_nodo(int16_t id, uint32_t *tam, uint16_t *permisos) {
+    if (id < 0 || id >= MAX_NODOS || nodos[id].tipo != NODO_ARCH) return -1;
     if (tam) *tam = nodos[id].tam;
     if (permisos) *permisos = nodos[id].permisos;
-    return nodos[id].datos;
+    return 0;
+}
+
+/* Mejora 6: el servidor web lee los archivos por partes (pueden ser de
+ * hasta 32 KB y no caben enteros en sus búferes). */
+int fs_leer_nodo(int16_t id, uint32_t desde, char *out, int max) {
+    if (id < 0 || id >= MAX_NODOS || nodos[id].tipo != NODO_ARCH) return -1;
+    return leer_contenido(id, desde, out, max);
+}
+
+/* Mejora 6, comando: bloques [archivo]
+ * Sin archivo: mapa de la FAT (qué bloques están libres y usados).
+ * Con archivo: su cadena de bloques, como en la clase: 5 -> 8 -> 9 -> FIN */
+void fs_cmd_bloques(const char *nombre) {
+    while (*nombre == ' ') nombre++;
+    int libres = fs_bloques_libres();
+    if (!*nombre) {
+        kset_color(0x0D); kprint("=== Bloques de TIC340FS (FAT) ===\n");
+        kset_color(0x07);
+        kprint("  Cada bloque: 512 B (1 sector). Total: "); kprint_dec(FS_NUM_BLOQUES);
+        kprint("  |  usados: "); kprint_dec((uint32_t)(FS_NUM_BLOQUES - libres));
+        kprint("  |  libres: "); kprint_dec((uint32_t)libres); kprint("\n");
+        kprint("  Mapa (cada signo = 8 bloques; '#' lleno, '+' a medias, '.' libre):\n  ");
+        for (int g = 0; g < FS_NUM_BLOQUES / 8; g++) {
+            int u = 0;
+            for (int b = g * 8; b < g * 8 + 8; b++) if (fat[b] != FAT_LIBRE) u++;
+            kset_color(u == 8 ? 0x0C : (u > 0 ? 0x0E : 0x0A));
+            kputc(u == 8 ? '#' : (u > 0 ? '+' : '.'));
+            if ((g + 1) % 64 == 0) kprint("\n  ");
+        }
+        kset_color(0x07);
+        kprint("\n  Archivos que usan bloques:\n");
+        int alguno = 0;
+        for (int i = 0; i < MAX_NODOS; i++) {
+            if (nodos[i].tipo != NODO_ARCH || primer_bloque[i] == SIN_BLOQUE) continue;
+            alguno = 1;
+            kprint("    "); kprint_pad(nodos[i].nombre, 24);
+            kprint_dec(nodos[i].tam); kprint(" bytes, ");
+            kprint_dec((uint32_t)bloques_de(i)); kprint(" bloque(s)\n");
+        }
+        if (!alguno) kprint("    (ninguno: todos caben dentro de su nodo de 4 KB)\n");
+        kprint("  Uso: bloques <archivo>  -> muestra su cadena en la FAT\n");
+        return;
+    }
+    int i = buscar(nombre, dir_actual);
+    if (i == -1 || nodos[i].tipo != NODO_ARCH) {
+        kprint("Error: archivo no encontrado.\n");
+        return;
+    }
+    kset_color(0x0D); kprint("=== Cadena de bloques de "); kprint(nombre); kprint(" ===\n");
+    kset_color(0x07);
+    kprint("  Tamaño: "); kprint_dec(nodos[i].tam); kprint(" bytes  =  ");
+    uint32_t en_nodo = nodos[i].tam < FS_EN_NODO ? nodos[i].tam : FS_EN_NODO;
+    kprint_dec(en_nodo); kprint(" en el nodo #"); kprint_dec((uint32_t)i);
+    int nb = bloques_de(i);
+    if (nb == 0) { kprint("\n  No usa bloques extra (cabe dentro del nodo).\n"); return; }
+    kprint(" + "); kprint_dec(nodos[i].tam - FS_EN_NODO); kprint(" en ");
+    kprint_dec((uint32_t)nb); kprint(" bloque(s)\n");
+    kprint("  primer_bloque[#"); kprint_dec((uint32_t)i); kprint("] = ");
+    kprint_dec(primer_bloque[i]); kprint("\n  Cadena: ");
+    kset_color(0x0F);
+    uint16_t b = primer_bloque[i];
+    int col = 10, guarda = 0;
+    while (b < FS_NUM_BLOQUES && guarda++ <= FS_NUM_BLOQUES) {
+        kprint_dec(b);
+        kprint(" -> ");
+        col += 8;
+        if (fat[b] == FAT_FIN) break;
+        b = fat[b];
+        if (col > 68) { kprint("\n          "); col = 10; }
+    }
+    kset_color(0x0A); kprint("FIN\n");
+    uint32_t ultimo = (nodos[i].tam - FS_EN_NODO) % FS_BLOQUE;
+    kset_color(0x07);
+    if (ultimo) {
+        kprint("  El último bloque usa "); kprint_dec(ultimo); kprint(" de 512 B (fragmentación interna: ");
+        kprint_dec(FS_BLOQUE - ultimo); kprint(" B sin usar).\n");
+    }
+    kprint("  En disco: bloque b = LBA "); kprint_dec(LBA_BLOQUES); kprint(" + b\n");
 }
 
 /* Hijos de una carpeta (padre = -1 es la raíz): primero carpetas, luego archivos */
