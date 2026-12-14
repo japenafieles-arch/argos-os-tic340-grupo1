@@ -874,6 +874,19 @@ static void youtube_reproducir(const char *vid, const char *titulo, const char *
 
     const char *err = 0;
     int r = yt_descargar_lote(vid, 0, YT_BATCH, &err);
+    /* La primera vez la pasarela puede tardar (yt-dlp descifra el enlace y ffmpeg
+       arranca): si responde "aún sin cuadros", se reintenta unas veces antes de
+       mostrar el error. Mientras tanto, ESC cancela. */
+    for (int intento = 1; intento <= 4 && (r == -3 || r == -4); intento++) {
+        y_barra_inf("La pasarela está preparando el video, un momento... (ESC para cancelar)", 1);
+        uint32_t tw = reloj_ticks();
+        while ((reloj_ticks() - tw) < 100u) {
+            int kc = teclado_poll_key();
+            if (kc == KEY_ESC) return;
+            reloj_hlt();
+        }
+        r = yt_descargar_lote(vid, 0, YT_BATCH, &err);
+    }
     if (r <= 0) {
         if (r == -5) return;
         kvga_dibujar_caja(9, 8, 62, 8, 0x1F, 0x1C);

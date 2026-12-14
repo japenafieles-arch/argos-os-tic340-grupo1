@@ -144,7 +144,7 @@ YT_PH = YT_H * 2  # 36 pixeles verticales
 WIN_SEC = 6
 WIN_FPS = 15                    # 15 cuadros por segundo (ARGOS precarga el tramo siguiente)
 WIN_FRAMES = WIN_SEC * WIN_FPS  # 30 frames por ventana
-MAX_VIDEO_SEC = 600             # Hasta 10 minutos por video (3000 frames)
+MAX_VIDEO_SEC = 4 * 3600        # Hasta 4 horas por video (antes 10 min: los videos largos se cortaban)
 
 _cache = {}
 _cache_lock = threading.Lock()
@@ -1441,6 +1441,8 @@ class StreamSession:
         self.last_req_frame = self.base_frame
         self.last_access = time.time()
         self.frames = {}   # frame_idx -> bytes (YT_W*YT_PH*3)
+        self.reconexiones = 0
+        self.leidos_ok = 0
         self.eof = False
         self.closed = False
         self.proc = None
@@ -1449,8 +1451,10 @@ class StreamSession:
         self._thread = threading.Thread(target=self._reader_loop, daemon=True)
         self._thread.start()
 
-    def _start_ffmpeg(self):
-        start_sec = self.base_frame / float(self.fps)
+    def _start_ffmpeg(self, desde_frame=None):
+        if desde_frame is None:
+            desde_frame = self.base_frame
+        start_sec = desde_frame / float(self.fps)
         cmd = [
             FFMPEG_EXE, "-hide_banner", "-loglevel", "error",
             "-user_agent", self.headers.get("User-Agent") or BROWSER_HEADERS["User-Agent"],
@@ -1509,12 +1513,29 @@ class StreamSession:
                         self.closed = True
                         break
 
-                raw = _read_exact(self.proc.stdout, self.FRAME_SZ)
+                raw = _read_exact(self.proc.stdout, self.FRAME_SZ) if self.proc else None
                 if raw is None:
+                    # ¿Final real del video o YouTube cortó la conexión a mitad?
+                    # YouTube suele cerrar descargas largas o que quedan quietas un rato
+                    # (la pasarela deja de leer cuando va muy adelantada). Si falta video,
+                    # se vuelve a abrir desde el cuadro donde se quedó, sin que ARGOS lo note.
+                    falta_video = self.next_idx < self.dur * self.fps - self.fps * 3
+                    if falta_video and not self.closed and self.reconexiones < 5:
+                        self.reconexiones += 1
+                        print(f"[ARGOS-YT] YouTube cortó el video en el cuadro {self.next_idx}; "
+                              f"reconectando ({self.reconexiones}/5)", flush=True)
+                        self._kill_proc()
+                        time.sleep(min(3.0, 0.7 * self.reconexiones))   # esperar un poco más cada vez
+                        self._start_ffmpeg(desde_frame=self.next_idx)
+                        if self.proc is not None:
+                            continue
                     with self.cond:
                         self.eof = True
                         self.cond.notify_all()
                     break
+                self.leidos_ok += 1
+                if self.leidos_ok % 150 == 0:
+                    self.reconexiones = 0          # 10 s seguidos sin cortes: reiniciar la cuenta
 
                 with self.cond:
                     self.frames[self.next_idx] = raw
@@ -1689,7 +1710,8 @@ def _fallback_storyboard_o_capturas(video_id):
                                 "sub": _yt_motivo.get(video_id) or "ffmpeg no pudo leer el video real",
                             }
                             with _yt_lock:
-                                _yt_meta_cache[video_id] = (time.time(), meta)
+                                # Guardar solo 1 minuto: luego se vuelve a intentar el video real
+                                _yt_meta_cache[video_id] = (time.time() - CACHE_TTL_SEG + 60, meta)
                             return meta
         except Exception:
             pass
@@ -1734,7 +1756,12 @@ def formatear_yt_batch(video_id, start, count):
                 sess = _obtener_stream_session(video_id, meta, 0)
                 rgb_list, hit_eof = sess.get_rgb_batch(0, count, timeout=8.0)
             else:
-                # Reintentar refrescando URL firmada una sola vez
+                # Corte a mitad del video: primero reabrir con el mismo enlace...
+                sess = _obtener_stream_session(video_id, meta, start)
+                rgb_list, hit_eof = sess.get_rgb_batch(start, count, timeout=8.0)
+            if not rgb_list and start < total - 15:
+                # ...y si tampoco, pedir a yt-dlp un enlace nuevo (los enlaces de YouTube caducan)
+                _cerrar_stream_activo()
                 with _yt_lock:
                     _yt_meta_cache.pop(video_id, None)
                 meta2 = _resolver_meta_video(video_id)
@@ -1747,8 +1774,20 @@ def formatear_yt_batch(video_id, start, count):
 
         if rgb_list and meta["kind"] == "stream":
             pal_hex, lote = _rgb_lote_a_halfblock(rgb_list, video_id)
-            real_total = (start + len(lote)) if hit_eof else total
+            # Solo es el final si de verdad está cerca del final; si no, fue un corte
+            # y la próxima petición abre una sesión nueva desde ese punto
+            cerca_del_final = start + len(lote) >= total - meta["fps"] * 5
+            real_total = (start + len(lote)) if (hit_eof and cerca_del_final) else total
             return _armar_respuesta_batch(meta["mode"], meta["fps"], meta["dur"], max(1, real_total), start, pal_hex, meta["sub"], lote)
+
+        if not rgb_list and not hit_eof and meta["kind"] == "stream":
+            # ffmpeg sigue trabajando pero aún no llegan cuadros (por ejemplo tras un
+            # salto largo en un video de más de una hora). Se responde "sin cuadros":
+            # ARGOS reintenta el mismo tramo en un momento y la sesión sigue abierta.
+            # Antes aquí se pasaba a la vista previa aunque el video real estuviera llegando.
+            print(f"[ARGOS-YT] Tramo {start} aún cargando; ARGOS reintentará", flush=True)
+            return _armar_respuesta_batch(meta["mode"], meta["fps"], meta["dur"], total, start, "",
+                                          "Cargando el video...", [])
 
         # Si el stream real no dio frames, caer a Storyboard HD
         _cerrar_stream_activo()
