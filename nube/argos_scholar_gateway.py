@@ -142,7 +142,7 @@ YT_W = 64
 YT_H = 18
 YT_PH = YT_H * 2  # 36 pixeles verticales
 WIN_SEC = 6
-WIN_FPS = 12                    # 12 cuadros por segundo: se ve fluido en ARGOS
+WIN_FPS = 15                    # 15 cuadros por segundo (ARGOS precarga el tramo siguiente)
 WIN_FRAMES = WIN_SEC * WIN_FPS  # 30 frames por ventana
 MAX_VIDEO_SEC = 600             # Hasta 10 minutos por video (3000 frames)
 
@@ -527,7 +527,10 @@ def extraer_paleta_optima(pil_imgs):
     """Extrae 14 colores optimos del lote + negro (0) y blanco (15) para el HUD."""
     if not HAS_PIL or not pil_imgs:
         return list(CLASSIC_VGA_PAL)
-    muestras = pil_imgs[:6]
+    # Muestras repartidas por todo el tramo (antes solo los 6 primeros cuadros:
+    # si la escena cambiaba a mitad del tramo, salía con colores equivocados)
+    paso = max(1, len(pil_imgs) // 8)
+    muestras = pil_imgs[::paso][:8]
     montaje = Image.new("RGB", (YT_W * len(muestras), YT_PH), (0, 0, 0))
     for idx, im in enumerate(muestras):
         montaje.paste(im, (idx * YT_W, 0))
@@ -609,8 +612,48 @@ def rgb_a_frame_halfblock(rgb_bytes, lut, w=YT_W, h=YT_H):
     return "\n".join(lines)
 
 
-def convertir_lote_pil(pil_imgs):
+# Última paleta usada por cada video: así los colores no "saltan" de un tramo a otro
+_yt_pal_prev = OrderedDict()
+
+
+def estabilizar_paleta(nueva, previa):
+    """Cada tramo de 2 s trae su propia paleta de 16 colores. Si un color nuevo se
+    parece mucho a uno del tramo anterior, se reusa el anterior: en la misma escena
+    la imagen ya no cambia de tono cada 2 segundos; en un cambio de escena sí se
+    usan los colores nuevos."""
+    if not previa or len(previa) != 16:
+        return nueva
+    usados = set()
+    medio = []
+    for c in nueva[1:15]:
+        mejor, mejor_d = None, 10 ** 9
+        for j in range(1, 15):
+            if j in usados:
+                continue
+            p = previa[j]
+            d = (c[0] - p[0]) ** 2 * 2 + (c[1] - p[1]) ** 2 * 3 + (c[2] - p[2]) ** 2
+            if d < mejor_d:
+                mejor, mejor_d = j, d
+        if mejor is not None and mejor_d < 2400:      # ~20 niveles de diferencia por canal
+            usados.add(mejor)
+            medio.append(previa[mejor])
+        else:
+            medio.append(c)
+    medio.sort(key=lambda c: c[0] * 299 + c[1] * 587 + c[2] * 114)
+    return [nueva[0]] + medio + [nueva[15]]
+
+
+def convertir_lote_pil(pil_imgs, clave=None):
     pal16 = extraer_paleta_optima(pil_imgs)
+    if clave:
+        with _yt_lock:
+            previa = _yt_pal_prev.get(clave)
+        pal16 = estabilizar_paleta(pal16, previa)
+        with _yt_lock:
+            _yt_pal_prev[clave] = pal16
+            _yt_pal_prev.move_to_end(clave)
+            while len(_yt_pal_prev) > 16:
+                _yt_pal_prev.popitem(last=False)
     lut = _construir_lut_paleta(pal16)
     frames = [rgb_a_frame_halfblock(im.tobytes(), lut, YT_W, YT_H) for im in pil_imgs]
     return pal_a_hex(pal16), frames
@@ -1083,6 +1126,61 @@ def _parse_dur_str(txt):
     return 0
 
 
+_yt_motivo = {}   # video_id -> por qué no se pudo bajar el video real (se muestra en ARGOS)
+
+
+def actualizar_ytdlp_en_fondo():
+    """YouTube cambia su página cada pocas semanas y un yt-dlp viejo deja de
+    funcionar (entonces el video cae a "vista previa", que se ve como GIF).
+    Una vez al día, al arrancar, la pasarela actualiza yt-dlp con pip en segundo
+    plano. Si no hay Internet o pip falla, no pasa nada: sigue con la versión que tiene."""
+    if importlib.util.find_spec("yt_dlp") is None:
+        return                                   # yt-dlp no vino de pip: no se toca
+    marca = os.path.join(os.path.expanduser("~"), ".argos_ytdlp_actualizado")
+    try:
+        if time.time() - os.path.getmtime(marca) < 24 * 3600:
+            return
+    except OSError:
+        pass
+
+    def tarea():
+        cmd = [sys.executable, "-m", "pip", "install", "--quiet", "--disable-pip-version-check",
+               "--upgrade", "yt-dlp[default]"]
+        if sys.prefix == sys.base_prefix:        # fuera de un entorno virtual: instalar para el usuario
+            cmd.append("--user")
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+            if r.returncode == 0:
+                with open(marca, "w") as f:
+                    f.write(time.strftime("%Y-%m-%d %H:%M"))
+                print("[ARGOS-YT] yt-dlp actualizado (o ya estaba al día)", flush=True)
+            else:
+                print(f"[ARGOS-YT] No se pudo actualizar yt-dlp: {(r.stderr or '').strip()[-200:]}", flush=True)
+        except Exception as e:
+            print(f"[ARGOS-YT] No se pudo actualizar yt-dlp: {e}", flush=True)
+
+    threading.Thread(target=tarea, daemon=True).start()
+
+
+def _motivo_ytdlp(stderr):
+    """Traduce el error de yt-dlp a una frase corta en español para la pantalla de ARGOS."""
+    e = (stderr or "").lower()
+    if "sign in to confirm" in e or "not a bot" in e:
+        return "YouTube pidió verificar que no eres un robot: prueba más tarde"
+    if "javascript" in e or "js runtime" in e or "n challenge" in e or "signature" in e:
+        return "Falta motor JavaScript (deno): ejecuta Instalar_ArgosOS.bat"
+    if "age" in e and ("restrict" in e or "confirm your age" in e):
+        return "Video con restricción de edad: no se puede ver sin cuenta"
+    if "private" in e or "unavailable" in e or "removed" in e:
+        return "YouTube no permite ver este video (privado o no disponible)"
+    if "requested format is not available" in e:
+        return "YouTube no ofreció un formato compatible: actualiza yt-dlp"
+    if "http error 403" in e or "forbidden" in e:
+        return "YouTube negó el acceso (403): la pasarela actualizará yt-dlp"
+    ult = [ln for ln in (stderr or "").splitlines() if ln.strip()]
+    return ("yt-dlp: " + ult[-1].replace("ERROR:", "").strip())[:72] if ult else "yt-dlp falló"
+
+
 def _resolver_meta_video(video_id):
     """Resuelve una sola vez la fuente del video (Full Stream, Full Storyboard o Miniaturas HD)."""
     ahora = time.time()
@@ -1103,32 +1201,57 @@ def _resolver_meta_video(video_id):
             ]
             if JS_RUNTIME and os.path.basename(JS_RUNTIME).lower().startswith("node"):
                 cmd += ["--js-runtimes", "node"]      # yt-dlp solo activa deno por defecto
+            # Se piden la duración, las cabeceras HTTP y el enlace directo del video.
+            # Las cabeceras se pasan luego a ffmpeg: YouTube rechaza (403) a veces
+            # un enlace pedido con otro "navegador" distinto al que usó yt-dlp.
             cmd += [
                 "-f", "worst[ext=mp4]/18/worstvideo[height<=360]/worst",
-                "--get-duration", "-g", yt_url,
+                "--print", "%(duration)s", "--print", "%(http_headers)j", "--print", "%(url)s",
+                yt_url,
             ]
             # 25 s: la primera vez yt-dlp y deno tardan más en descifrar el enlace
             p = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
+            if p.returncode != 0:
+                _yt_motivo[video_id] = _motivo_ytdlp(p.stderr)
+                print(f"[ARGOS-YT] yt-dlp falló: {(p.stderr or '').strip()[-300:]}", flush=True)
             if p.returncode == 0:
                 lines = [ln.strip() for ln in p.stdout.splitlines() if ln.strip()]
                 stream_url = next((ln for ln in lines if ln.startswith("http")), "")
-                dur_line = next((ln for ln in lines if not ln.startswith("http")), "")
+                dur_line = next((ln for ln in lines if not ln.startswith(("http", "{"))), "")
+                try:
+                    cabeceras = json.loads(next((ln for ln in lines if ln.startswith("{")), "{}"))
+                except Exception:
+                    cabeceras = {}
+                if not stream_url:
+                    _yt_motivo[video_id] = "yt-dlp no devolvió el enlace del video"
                 if stream_url:
-                    dur_s = _parse_dur_str(dur_line)
+                    _yt_motivo.pop(video_id, None)
+                    try:
+                        dur_s = int(float(dur_line))
+                    except ValueError:
+                        dur_s = _parse_dur_str(dur_line)
                     if dur_s <= 0:
                         dur_s = 180
                     dur_s = min(dur_s, MAX_VIDEO_SEC)
                     meta = {
                         "kind": "stream",
                         "stream_url": stream_url,
+                        "headers": cabeceras if isinstance(cabeceras, dict) else {},
                         "mode": f"VIDEO COMPLETO 16:9 ({WIN_FPS} FPS)",
                         "fps": WIN_FPS,
                         "dur": dur_s,
                         "total": max(WIN_FRAMES, dur_s * WIN_FPS),
                         "sub": f"Video real completo 16:9 (64x36 DAC) | youtu.be/{video_id}",
                     }
+        except subprocess.TimeoutExpired:
+            _yt_motivo[video_id] = "yt-dlp tardó demasiado (Internet lento): prueba de nuevo"
         except Exception as e:
+            _yt_motivo[video_id] = f"yt-dlp no se pudo ejecutar: {e}"
             print(f"[ARGOS-YT] Nivel 1 (yt-dlp) no disponible para {video_id}: {e}", flush=True)
+    elif not HAS_YTDLP:
+        _yt_motivo[video_id] = "Falta yt-dlp en la pasarela: ejecuta Instalar_ArgosOS.bat"
+    else:
+        _yt_motivo[video_id] = "Falta ffmpeg en la pasarela: ejecuta Instalar_ArgosOS.bat"
 
     # Nivel 2: Storyboard completo de YouTube (decenas de escenas reales a lo largo de todo el video)
     if meta is None and HAS_PIL:
@@ -1194,7 +1317,7 @@ def _resolver_meta_video(video_id):
                                     "fps": 3,
                                     "dur": dur_s if dur_s > 0 else max(1, len(pil_tiles) // 3),
                                     "total": len(pil_tiles),
-                                    "sub": desc or f"Recorrido completo del video (Storyboard HD) | youtu.be/{video_id}",
+                                    "sub": _yt_motivo.get(video_id) or desc or "Imágenes sueltas del video (storyboard)",
                                 }
         except Exception as e:
             print(f"[ARGOS-YT] Nivel 2 (storyboard) falló para {video_id}: {e}", flush=True)
@@ -1237,7 +1360,7 @@ def _resolver_meta_video(video_id):
                 "fps": 4,
                 "dur": max(1, len(pil_frames) // 4),
                 "total": len(pil_frames),
-                "sub": f"Fotogramas reales HD 16:9 (Paleta DAC) | youtu.be/{video_id}",
+                "sub": _yt_motivo.get(video_id) or "Solo 4 capturas del video",
             }
 
     if meta is None:
@@ -1248,7 +1371,7 @@ def _resolver_meta_video(video_id):
             "fps": fps,
             "dur": dur,
             "total": len(fr),
-            "sub": f"Instala pillow/yt-dlp/ffmpeg en host | youtu.be/{video_id}",
+            "sub": _yt_motivo.get(video_id) or "Instala pillow/yt-dlp/ffmpeg: ejecuta Instalar_ArgosOS.bat",
             "pal_hex": pal_h,
             "frames": fr,
         }
@@ -1280,9 +1403,10 @@ class StreamSession:
     """
     FRAME_SZ = YT_W * YT_PH * 3
 
-    def __init__(self, video_id, stream_url, start_frame, fps, dur):
+    def __init__(self, video_id, stream_url, start_frame, fps, dur, headers=None):
         self.video_id = video_id
         self.stream_url = stream_url
+        self.headers = headers or {}
         self.fps = max(1, int(fps))
         self.dur = max(1, int(dur))
         self.base_frame = max(0, int(start_frame))
@@ -1302,10 +1426,14 @@ class StreamSession:
         start_sec = self.base_frame / float(self.fps)
         cmd = [
             FFMPEG_EXE, "-hide_banner", "-loglevel", "error",
-            "-user_agent", BROWSER_HEADERS["User-Agent"],
+            "-user_agent", self.headers.get("User-Agent") or BROWSER_HEADERS["User-Agent"],
             "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "2",
             "-rw_timeout", "10000000",
         ]
+        extra = "".join(f"{k}: {v}\r\n" for k, v in self.headers.items()
+                        if k.lower() not in ("user-agent",) and isinstance(v, str))
+        if extra:
+            cmd += ["-headers", extra]
         # Solo usar -ss cuando el usuario salta manualmente (start=0 lee directo sin HTTP Range seek)
         if start_sec >= 0.5:
             cmd += ["-ss", f"{start_sec:.2f}"]
@@ -1453,7 +1581,7 @@ def _obtener_stream_session(video_id, meta, start_frame):
             old = _active_stream
             _active_stream = None
             old.close()
-        sess = StreamSession(video_id, meta["stream_url"], start_frame, meta["fps"], meta["dur"])
+        sess = StreamSession(video_id, meta["stream_url"], start_frame, meta["fps"], meta["dur"], meta.get("headers"))
         _active_stream = sess
         return sess
 
@@ -1467,10 +1595,10 @@ def _cerrar_stream_activo():
             old.close()
 
 
-def _rgb_lote_a_halfblock(rgb_list):
+def _rgb_lote_a_halfblock(rgb_list, clave=None):
     if HAS_PIL:
         pil_imgs = [Image.frombytes("RGB", (YT_W, YT_PH), raw) for raw in rgb_list]
-        return convertir_lote_pil(pil_imgs)
+        return convertir_lote_pil(pil_imgs, clave)
     lut = _construir_lut_paleta(CLASSIC_VGA_PAL)
     return pal_a_hex(CLASSIC_VGA_PAL), [rgb_a_frame_halfblock(raw, lut, YT_W, YT_H) for raw in rgb_list]
 
@@ -1531,7 +1659,7 @@ def _fallback_storyboard_o_capturas(video_id):
                                 "fps": 3,
                                 "dur": dur_s if dur_s > 0 else max(1, len(pil_tiles) // 3),
                                 "total": len(pil_tiles),
-                                "sub": f"Storyboard completo 16:9 (respaldo fluido) | youtu.be/{video_id}",
+                                "sub": _yt_motivo.get(video_id) or "ffmpeg no pudo leer el video real",
                             }
                             with _yt_lock:
                                 _yt_meta_cache[video_id] = (time.time(), meta)
@@ -1591,15 +1719,22 @@ def formatear_yt_batch(video_id, start, count):
                     meta = meta2
 
         if rgb_list and meta["kind"] == "stream":
-            pal_hex, lote = _rgb_lote_a_halfblock(rgb_list)
+            pal_hex, lote = _rgb_lote_a_halfblock(rgb_list, video_id)
             real_total = (start + len(lote)) if hit_eof else total
             return _armar_respuesta_batch(meta["mode"], meta["fps"], meta["dur"], max(1, real_total), start, pal_hex, meta["sub"], lote)
 
         # Si el stream real no dio frames, caer a Storyboard HD
         _cerrar_stream_activo()
+        _yt_motivo.setdefault(video_id, "ffmpeg no pudo leer el video (YouTube cortó la descarga)")
         fb = _fallback_storyboard_o_capturas(video_id)
         if fb is not None:
             meta = fb
+        else:
+            # Sin storyboard tampoco: animación de respaldo (antes daba error 500 por falta de "frames")
+            m_s, fps_d, dur_d, sub_d, pal_d, fr_d = generar_demo_hd("DEMO_ONDAS")
+            meta = {"kind": "static", "mode": "RESPALDO HD 16:9", "fps": fps_d, "dur": dur_d,
+                    "total": len(fr_d), "pal_hex": pal_d, "frames": fr_d,
+                    "sub": _yt_motivo.get(video_id) or "ffmpeg no pudo leer el video real"}
 
     if meta["kind"] == "pil_list":
         imgs = meta["imgs"]
@@ -2800,6 +2935,7 @@ def main():
         faltan = [n for n, ok in (("ffmpeg", HAS_FFMPEG), ("yt-dlp", HAS_YTDLP), ("deno", HAS_JS)) if not ok]
         print(f"  YouTube: falta {', '.join(faltan)} -> se verá como GIF (storyboard).", flush=True)
         print('  Arreglo: py -m pip install --user -U "yt-dlp[default]" imageio-ffmpeg deno', flush=True)
+    actualizar_ytdlp_en_fondo()
     print(f"  Lector de PDF: {'listo' if HAS_PYPDF else 'falta pypdf (py -m pip install --user pypdf)'}", flush=True)
     print("===================================================================", flush=True)
     try:

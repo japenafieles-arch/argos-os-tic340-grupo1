@@ -22,8 +22,9 @@
 #define YT_X0      7     /* Marco 66x20 centrado: cols 7..72, video interno cols 8..71 */
 #define YT_Y0      2     /* Filas 2..21, video interno filas 3..20 */
 #define YT_MAX_RES 6
-#define YT_BATCH   30    /* cuadros por pedido: menos pausas entre tramos (2,5 s a 12 FPS) */
+#define YT_BATCH   30    /* cuadros por tramo (2 s a 15 FPS) */
 #define YT_RX_SZ   102400 /* ~2,4 KB por cuadro x 30 + cabecera */
+#define YT_FPS_MAX 15    /* cuadros por segundo como máximo (PIT a 100 Hz: ~6,7 tics por cuadro) */
 
 typedef struct {
     char id[20];
@@ -590,7 +591,9 @@ static int yt_parsear_batch(char *raw, int total_len) {
     int body = y_saltar_http_hdr(raw, &total_len);
     if (body < 0) return -1;
 
-    int old_count = yt_lote_count;
+    /* Guardar el estado del tramo actual por si la respuesta llega vacía */
+    int old_count = yt_lote_count, old_fps = yt_fps, old_dur = yt_dur_seg;
+    int old_total = yt_total_frames, old_start = yt_lote_start;
     yt_lote_count = 0;
     yt_fps = 5;
     yt_dur_seg = 0;
@@ -633,7 +636,7 @@ static int yt_parsear_batch(char *raw, int total_len) {
                 y_copiar_utf8_vga(yt_modo_str, sizeof(yt_modo_str), ln + 6, llen - 6);
             else if (llen > 5 && y_empieza(ln, "FPS: ")) {
                 int fv = y_parse_int(ln + 5, llen - 5);
-                if (fv >= 1 && fv <= 12) yt_fps = fv;
+                if (fv >= 1 && fv <= YT_FPS_MAX) yt_fps = fv;
             } else if (llen > 5 && y_empieza(ln, "DUR: ")) {
                 yt_dur_seg = y_parse_int(ln + 5, llen - 5);
             } else if (llen > 7 && y_empieza(ln, "TOTAL: ")) {
@@ -648,8 +651,16 @@ static int yt_parsear_batch(char *raw, int total_len) {
         }
     }
 
+    /* Si la respuesta llegó cortada, el último cuadro está incompleto: descartarlo
+       (si no, se vería una franja negra en la parte de abajo) */
+    if (cur_f >= 0 && cur_f == yt_lote_count - 1 && cur_r < YT_H) yt_lote_count--;
+
     if (yt_lote_count <= 0) {
-        yt_lote_count = old_count;
+        yt_lote_count   = old_count;
+        yt_fps          = old_fps;
+        yt_dur_seg      = old_dur;
+        yt_total_frames = old_total;
+        yt_lote_start   = old_start;
         return 0;
     }
     if (!yt_tiene_pal) yt_parsear_paleta("", 0);
@@ -658,8 +669,8 @@ static int yt_parsear_batch(char *raw, int total_len) {
     return yt_lote_count;
 }
 
-static int yt_descargar_lote(const char *vid, int start, int count, const char **err_out) {
-    char ruta[140];
+/* Arma "/yt/batch?v=ID&start=N&count=M" */
+static void yt_ruta_lote(const char *vid, int start, int count, char *ruta) {
     int p = 0;
     const char *p1 = "/yt/batch?v=";
     const char *p2 = "&start=";
@@ -675,6 +686,11 @@ static int yt_descargar_lote(const char *vid, int start, int count, const char *
     for (int i = 0; p3[i]; i++) ruta[p++] = p3[i];
     for (int i = 0; nc[i]; i++) ruta[p++] = nc[i];
     ruta[p] = '\0';
+}
+
+static int yt_descargar_lote(const char *vid, int start, int count, const char **err_out) {
+    char ruta[140];
+    yt_ruta_lote(vid, start, count, ruta);
 
     int code = 0;
     int n = net_http_get_ex(scholar_gateway_host(), scholar_gateway_port(), ruta, yt_rx_buf, YT_RX_SZ, &code, 1);
@@ -737,8 +753,7 @@ static void yt_pintar_frame(int fi, int estilo_ascii, int color_mode) {
 
 static void yt_dibujar_hud(const char *titulo, int frame_abs, int total, int fps_cur,
                            int pausado, int estilo_ascii, int color_mode) {
-    (void)fps_cur; (void)estilo_ascii; (void)color_mode;
-    (void)yt_modo_str; (void)yt_sub_str; (void)y_u32_str;
+    (void)estilo_ascii; (void)color_mode;
 
     char vacio[81];
     for (int i = 0; i < COLS; i++) vacio[i] = ' ';
@@ -774,11 +789,73 @@ static void yt_dibujar_hud(const char *titulo, int frame_abs, int total, int fps
     kvga_texto_en(65, 22, 0x0F, " / ");
     kvga_texto_en(68, 22, 0x0F, t_tot);
 
-    /* Fila 23: Espacio limpio sin texto tecnico */
+    /* Fila 23: qué se está viendo. Si la pasarela no pudo bajar el video real,
+       muestra una "vista previa" (imágenes sueltas del video, como un GIF): se
+       avisa con el motivo para que el usuario sepa que no es un fallo de ARGOS. */
     kvga_texto_en(0, 23, 0x0F, vacio);
+    if (y_empieza(yt_modo_str, "VIDEO")) {
+        char linea[40], num[8];
+        int p = 0;
+        const char *a = "Video real a ";
+        for (int i = 0; a[i]; i++) linea[p++] = a[i];
+        y_u32_str((uint32_t)fps_cur, num);
+        for (int i = 0; num[i]; i++) linea[p++] = num[i];
+        const char *b = " cuadros/s";
+        for (int i = 0; b[i]; i++) linea[p++] = b[i];
+        linea[p] = '\0';
+        kvga_texto_en(7, 23, 0x0F, linea);
+    } else if (y_empieza(yt_modo_str, "DEMO")) {
+        kvga_texto_en(7, 23, 0x0F, "Video de demostración integrado");
+    } else {
+        kvga_texto_en(1, 23, 0xF0, " VISTA PREVIA ");
+        y_texto_trunc(16, 23, 63, 0x0F, yt_sub_str[0] ? yt_sub_str : "La pasarela no pudo bajar el video real.");
+    }
 
     /* Fila 24: Controles esenciales */
     y_barra_inf_video("Espacio: Pausa   |   Izq/Der: Saltar   |   ESC: Volver", 1);
+}
+
+/* ==================== PRECARGA DEL TRAMO SIGUIENTE (doble búfer) ====================
+ * Antes, al terminar los 30 cuadros de un tramo el reproductor se detenía a
+ * descargar el siguiente: la imagen se congelaba y el video parecía un GIF.
+ * Ahora, apenas empieza un tramo se pide el siguiente en segundo plano
+ * (net_http_async_*): los bytes llegan a yt_rx_buf mientras se ven los cuadros
+ * de yt_top/yt_bot. Al acabar el tramo solo queda interpretar el texto. */
+static int yt_pre_activa = 0;   /* 1 = hay un tramo pedido en segundo plano */
+
+static void yt_precarga_iniciar(const char *vid) {
+    int tot = yt_total_frames > 0 ? yt_total_frames : 1;
+    int siguiente = (yt_lote_start + yt_lote_count) % tot;
+    char ruta[140];
+    yt_ruta_lote(vid, siguiente, YT_BATCH, ruta);
+    yt_pre_activa = (net_http_async_iniciar(scholar_gateway_host(), scholar_gateway_port(),
+                                            ruta, yt_rx_buf, YT_RX_SZ) == 0);
+}
+
+static void yt_precarga_cancelar(void) {
+    if (yt_pre_activa) net_http_async_cancelar();
+    yt_pre_activa = 0;
+}
+
+/* Al terminar el tramo actual: espera (si hace falta) a que termine la precarga
+ * y la convierte en el tramo actual.
+ * Devuelve 1 = listo, 0 = falló (usar descarga normal), -1 = el usuario pulsó ESC. */
+static int yt_precarga_usar(void) {
+    if (!yt_pre_activa) return 0;
+    if (!net_http_async_avanzar()) {
+        /* La red va más lenta que el video: avisar y esperar sin congelar el teclado */
+        y_barra_inf_video("Cargando el siguiente tramo del video... (ESC para salir)", 1);
+        while (!net_http_async_avanzar()) {
+            int k = teclado_poll_key();
+            if (k == KEY_ESC || k == 'q' || k == 'Q') { yt_precarga_cancelar(); return -1; }
+            reloj_hlt();
+        }
+    }
+    yt_pre_activa = 0;
+    int code = 0;
+    int n = net_http_async_resultado(&code);
+    if (n <= 0 || code != 200) return 0;
+    return yt_parsear_batch(yt_rx_buf, n) > 0 ? 1 : 0;
 }
 
 static void youtube_reproducir(const char *vid, const char *titulo, const char *canal) {
@@ -821,10 +898,19 @@ static void youtube_reproducir(const char *vid, const char *titulo, const char *
     int next_req     = -1;
     int fallos_seg   = 0;
 
+    /* Reloj del video: el cuadro n debe verse en reloj_base + n * 100 / fps tics.
+       Así 15 cuadros/s salen parejos aunque 100/15 no sea un número entero, y el
+       tiempo de dibujar o de recibir datos no retrasa el video. */
+    uint32_t reloj_base = reloj_ticks();
+    int      n_cuadro   = 0;
+
     yt_aplicar_modo_color(color_mode);
+    yt_precarga_iniciar(vid);
 
     while (1) {
         if (next_req >= 0) {
+            /* Salto (flechas, R) o fallo de la precarga: descarga normal del tramo pedido */
+            yt_precarga_cancelar();
             int destino = next_req;
             y_barra_inf_video("Cargando siguiente tramo del video desde Internet (ESC para salir)...", 1);
             int nr = yt_descargar_lote(vid, destino, YT_BATCH, &err);
@@ -852,7 +938,10 @@ static void youtube_reproducir(const char *vid, const char *titulo, const char *
                 fallos_seg = 0;
                 yt_aplicar_modo_color(color_mode);
                 fi = 0;
+                yt_precarga_iniciar(vid);
             }
+            reloj_base = reloj_ticks();
+            n_cuadro = 0;
         }
         if (fi >= yt_lote_count) fi = 0;
 
@@ -861,18 +950,29 @@ static void youtube_reproducir(const char *vid, const char *titulo, const char *
         yt_pintar_frame(fi, estilo_ascii, color_mode);
         yt_dibujar_hud(titulo, frame_abs, tot, fps_cur, pausado, estilo_ascii, color_mode);
 
-        uint32_t espera = (uint32_t)(PIT_HZ / (fps_cur > 0 ? fps_cur : 4));
-        if (espera < 8u) espera = 8u;
-        uint32_t t0 = reloj_ticks();
+        /* Si el video se atrasó mucho (más de 1/4 s), retomar el ritmo desde ahora
+           en vez de pasar cuadros a toda prisa para "alcanzar" */
+        int fps_ok = fps_cur > 0 ? fps_cur : 4;
+        uint32_t toca = reloj_base + (uint32_t)(((n_cuadro + 1) * PIT_HZ) / fps_ok);
+        if ((int32_t)(reloj_ticks() - toca) > 25) {
+            reloj_base = reloj_ticks();
+            n_cuadro = 0;
+            toca = reloj_base + (uint32_t)(PIT_HZ / fps_ok);
+        }
 
         while (1) {
+            /* Mientras se espera el próximo cuadro, seguir bajando el tramo siguiente */
+            if (yt_pre_activa) net_http_async_avanzar();
+
             int k = teclado_poll_key();
             if (k != 0) {
                 if (k == KEY_ESC || k == 'q' || k == 'Q') goto salir_reproductor;
                 if (k == ' ') {
                     pausado = !pausado;
                     yt_dibujar_hud(titulo, frame_abs, tot, fps_cur, pausado, estilo_ascii, color_mode);
-                    t0 = reloj_ticks();
+                    reloj_base = reloj_ticks();
+                    n_cuadro = 0;
+                    toca = reloj_base + (uint32_t)(PIT_HZ / fps_ok);
                 } else if (k == 'm' || k == 'M') {
                     estilo_ascii = !estilo_ascii;
                     yt_pintar_frame(fi, estilo_ascii, color_mode);
@@ -882,11 +982,13 @@ static void youtube_reproducir(const char *vid, const char *titulo, const char *
                     yt_aplicar_modo_color(color_mode);
                     yt_pintar_frame(fi, estilo_ascii, color_mode);
                     yt_dibujar_hud(titulo, frame_abs, tot, fps_cur, pausado, estilo_ascii, color_mode);
-                } else if (k == '+' || k == '=') {
-                    if (fps_cur < 12) fps_cur++;
-                    yt_dibujar_hud(titulo, frame_abs, tot, fps_cur, pausado, estilo_ascii, color_mode);
-                } else if (k == '-' || k == '_') {
-                    if (fps_cur > 1) fps_cur--;
+                } else if (k == '+' || k == '=' || k == '-' || k == '_') {
+                    if ((k == '+' || k == '=') && fps_cur < YT_FPS_MAX) fps_cur++;
+                    if ((k == '-' || k == '_') && fps_cur > 1) fps_cur--;
+                    fps_ok = fps_cur;
+                    reloj_base = reloj_ticks();
+                    n_cuadro = 0;
+                    toca = reloj_base + (uint32_t)(PIT_HZ / fps_ok);
                     yt_dibujar_hud(titulo, frame_abs, tot, fps_cur, pausado, estilo_ascii, color_mode);
                 } else if (k == KEY_RIGHT) {
                     int salto = (fps_cur * 6 > YT_BATCH) ? (fps_cur * 6) : YT_BATCH;
@@ -910,10 +1012,20 @@ static void youtube_reproducir(const char *vid, const char *titulo, const char *
                 }
             }
 
-            if (!pausado && (reloj_ticks() - t0) >= espera) {
+            if (!pausado && (int32_t)(reloj_ticks() - toca) >= 0) {
                 fi++;
+                n_cuadro++;
                 if (fi >= yt_lote_count) {
-                    next_req = (yt_lote_start + yt_lote_count) % tot;
+                    /* Fin del tramo: pasar al que se bajó en segundo plano */
+                    int u = yt_precarga_usar();
+                    if (u < 0) goto salir_reproductor;
+                    if (u > 0) {
+                        fi = 0;
+                        yt_aplicar_modo_color(color_mode);   /* paleta del tramo nuevo */
+                        yt_precarga_iniciar(vid);
+                    } else {
+                        next_req = (yt_lote_start + yt_lote_count) % tot;
+                    }
                 }
                 break;
             }
@@ -922,6 +1034,7 @@ static void youtube_reproducir(const char *vid, const char *titulo, const char *
     }
 
 salir_reproductor:
+    yt_precarga_cancelar();
     kvga_paleta_restaurar(1);
     kvga_cursor_visible(1);
     reloj_refrescar_barra();

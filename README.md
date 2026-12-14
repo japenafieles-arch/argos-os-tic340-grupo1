@@ -95,6 +95,18 @@ Internet → *5. Verificar conexión* revisa paso a paso tarjeta, IP (DHCP), DNS
 pasarela, y dice qué hacer. La pasarela elegida se guarda en `pasarela.cfg`
 (escribe `auto` para volver a la del PC).
 
+## Video de YouTube fluido
+
+- La pasarela baja el video con yt-dlp, ffmpeg lo reduce a 64x36 píxeles y
+  15 cuadros/s, y lo manda a ARGOS en tramos de 30 cuadros (2 s) con su paleta
+  de 16 colores (los colores parecidos se reusan entre tramos para que no salten).
+- ARGOS usa doble búfer: mientras muestra un tramo, baja el siguiente en segundo
+  plano (`net_http_async_*` en net.c) y el reloj del video (PIT a 100 Hz) marca
+  cada cuadro. Antes se detenía a descargar cada 2 s y se veía como un GIF.
+- Si la pasarela no puede bajar el video real (falta yt-dlp/deno o YouTube lo
+  bloquea), muestra una "VISTA PREVIA" (imágenes sueltas) y ARGOS dice el motivo
+  debajo del video. La pasarela actualiza yt-dlp sola una vez al día.
+
 ## Navegador web de texto y lector de PDF (Módulo 10)
 
 - Internet → *2. Navegador Web en Texto* o el comando `web <búsqueda>`

@@ -814,7 +814,16 @@ int net_resolver_dns(const char *dominio, uint32_t *ip_out) {
 }
 
 /* ---------- Cliente TCP + HTTP/1.1 ---------- */
-int net_http_get_ex(const char *host, uint16_t port, const char *ruta, char *out_buf, int max_len, int *http_code, int cancel_esc) {
+
+/* Petición HTTP de la conexión actual (se guarda para poder reenviarla) */
+static char     http_req[512];
+static int      http_req_len = 0;
+static uint32_t http_req_seq = 0;
+
+/* Pasos 1 y 2 de una descarga: resolver, conectar (SYN -> SYN+ACK -> ACK) y
+ * enviar el GET. Lo usan tanto la descarga normal como la descarga en segundo
+ * plano. Devuelve 0 si la petición salió, o un número negativo si falló. */
+static int http_conectar_y_pedir(const char *host, uint16_t port, const char *ruta, char *out_buf, int max_len) {
     if (!net_tiene_ip()) return -1;
     uint32_t dst_ip = 0;
     if (net_resolver_dns(host, &dst_ip) != 0) return -2;
@@ -861,28 +870,65 @@ int net_http_get_ex(const char *host, uint16_t port, const char *ruta, char *out
     }
 
     /* 2) Construir y enviar peticion HTTP/1.1 */
-    char req[512];
     int r = 0;
     const char *p1 = "GET ";
     const char *p2 = " HTTP/1.1\r\nHost: ";
     const char *p3 = "\r\nUser-Agent: ARGOS-OS/6.0\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n";
-    for (int i = 0; p1[i] && r < 500; i++) req[r++] = p1[i];
-    if (!ruta || !ruta[0]) { req[r++] = '/'; }
+    for (int i = 0; p1[i] && r < 500; i++) http_req[r++] = p1[i];
+    if (!ruta || !ruta[0]) { http_req[r++] = '/'; }
     else {
-        if (ruta[0] != '/') req[r++] = '/';
-        for (int i = 0; ruta[i] && r < 350; i++) req[r++] = ruta[i];
+        if (ruta[0] != '/') http_req[r++] = '/';
+        for (int i = 0; ruta[i] && r < 350; i++) http_req[r++] = ruta[i];
     }
-    for (int i = 0; p2[i] && r < 420; i++) req[r++] = p2[i];
-    for (int i = 0; host[i] && r < 460; i++) req[r++] = host[i];
-    for (int i = 0; p3[i] && r < 511; i++) req[r++] = p3[i];
-    req[r] = '\0';
+    for (int i = 0; p2[i] && r < 420; i++) http_req[r++] = p2[i];
+    for (int i = 0; host[i] && r < 460; i++) http_req[r++] = host[i];
+    for (int i = 0; p3[i] && r < 511; i++) http_req[r++] = p3[i];
+    http_req[r] = '\0';
+    http_req_len = r;
 
-    uint32_t req_seq = tcp_snd_nxt;
-    tcp_enviar_seg(TCP_PSH | TCP_ACK, (const uint8_t *)req, (uint16_t)r);
+    http_req_seq = tcp_snd_nxt;
+    tcp_enviar_seg(TCP_PSH | TCP_ACK, (const uint8_t *)http_req, (uint16_t)r);
     tcp_snd_nxt += (uint32_t)r;
+    return 0;
+}
+
+/* Reenvía el GET (por si se perdió en el NAT) sin mover el número de secuencia */
+static void http_reenviar_peticion(void) {
+    uint32_t saved_nxt = tcp_snd_nxt;
+    tcp_snd_nxt = http_req_seq;
+    tcp_enviar_seg(TCP_PSH | TCP_ACK, (const uint8_t *)http_req, (uint16_t)http_req_len);
+    tcp_snd_nxt = saved_nxt;
+}
+
+/* Cierra la conexión actual (FIN) si el servidor no la cerró antes */
+static void http_cerrar(void) {
+    if (tcp_activo && !tcp_cerrado) {
+        tcp_enviar_seg(TCP_FIN | TCP_ACK, 0, 0);
+        tcp_snd_nxt++;
+    }
+    tcp_activo = 0;
+}
+
+/* Lee el código de la primera línea "HTTP/1.1 200 OK" */
+static int http_leer_codigo(const char *buf, int len) {
+    if (len < 12 || buf[0] != 'H' || buf[1] != 'T' || buf[2] != 'T' || buf[3] != 'P') return 0;
+    int k = 0;
+    while (k < len && buf[k] != ' ') k++;
+    while (k < len && buf[k] == ' ') k++;
+    int code = 0;
+    for (int d = 0; d < 3 && k + d < len; d++) {
+        if (buf[k + d] >= '0' && buf[k + d] <= '9')
+            code = code * 10 + (buf[k + d] - '0');
+    }
+    return code;
+}
+
+int net_http_get_ex(const char *host, uint16_t port, const char *ruta, char *out_buf, int max_len, int *http_code, int cancel_esc) {
+    int rc = http_conectar_y_pedir(host, port, ruta, out_buf, max_len);
+    if (rc < 0) return rc;
 
     /* 3) Recibir segmentos hasta FIN, cancelacion ESC o inactividad */
-    t0 = reloj_ticks();
+    uint32_t t0 = reloj_ticks();
     uint32_t ult_dato = t0;
     int prev_len = 0;
     int cancelado = 0;
@@ -900,10 +946,7 @@ int net_http_get_ex(const char *host, uint16_t port, const char *ruta, char *out
         if (tcp_user_len > 0 && (reloj_ticks() - ult_dato) > 220) break;
         if (tcp_user_len == 0 && !reenvio_req && (reloj_ticks() - t0) > 350) {
             /* Si el paquete HTTP GET se perdio en NAT, reenviarlo 1 vez */
-            uint32_t saved_nxt = tcp_snd_nxt;
-            tcp_snd_nxt = req_seq;
-            tcp_enviar_seg(TCP_PSH | TCP_ACK, (const uint8_t *)req, (uint16_t)r);
-            tcp_snd_nxt = saved_nxt;
+            http_reenviar_peticion();
             reenvio_req = 1;
         }
         if (cancel_esc && teclado_senal_recibida()) { cancelado = 1; break; }  /* Mejora 2 */
@@ -911,29 +954,108 @@ int net_http_get_ex(const char *host, uint16_t port, const char *ruta, char *out
     }
     if (cancel_esc) teclado_senal_desarmar();
 
-    if (!tcp_cerrado) {
-        tcp_enviar_seg(TCP_FIN | TCP_ACK, 0, 0);
-        tcp_snd_nxt++;
-    }
-    tcp_activo = 0;
+    http_cerrar();
 
-    if (http_code) {
-        *http_code = 0;
-        if (tcp_user_len >= 12 && out_buf[0] == 'H' && out_buf[1] == 'T' &&
-            out_buf[2] == 'T' && out_buf[3] == 'P') {
-            int k = 0;
-            while (k < tcp_user_len && out_buf[k] != ' ') k++;
-            while (k < tcp_user_len && out_buf[k] == ' ') k++;
-            int code = 0;
-            for (int d = 0; d < 3 && k + d < tcp_user_len; d++) {
-                if (out_buf[k + d] >= '0' && out_buf[k + d] <= '9')
-                    code = code * 10 + (out_buf[k + d] - '0');
-            }
-            *http_code = code;
-        }
-    }
+    if (http_code) *http_code = http_leer_codigo(out_buf, tcp_user_len);
     if (cancelado) return -5;
     return tcp_user_len;
+}
+
+/* ---------- Descarga HTTP en segundo plano (sin bloquear) ----------
+ *
+ * ArgosOS es monotarea: net_http_get_ex() deja la CPU esperando hasta que llega
+ * toda la respuesta. Para el video eso congelaba la imagen entre tramos.
+ * Estas funciones reparten la descarga en pasos cortos: el reproductor llama a
+ * net_http_async_avanzar() mientras espera el siguiente cuadro (unos 60 ms), y
+ * así el tramo siguiente se baja MIENTRAS se ve el actual (doble búfer).
+ *
+ *   net_http_async_iniciar()   conecta y envía el GET (rápido en la red local)
+ *   net_http_async_avanzar()   revisa la tarjeta de red; 1 = terminó, 0 = sigue
+ *   net_http_async_resultado() bytes recibidos (o <0 si falló) y código HTTP
+ *   net_http_async_cancelar()  corta la descarga (por ejemplo al salir con ESC)
+ *
+ * Solo hay una conexión TCP a la vez: no se debe llamar a otra descarga
+ * mientras una en segundo plano está activa (primero cancelarla). */
+static int      as_activa    = 0;   /* 1 = descarga en curso */
+static int      as_terminada = 0;   /* 1 = ya hay resultado */
+static int      as_resultado = 0;   /* bytes recibidos o error (<0) */
+static int      as_codigo    = 0;   /* código HTTP (200, 404...) */
+static int      as_max       = 0;
+static char    *as_buf       = 0;
+static uint32_t as_t0        = 0;
+static uint32_t as_ult_dato  = 0;
+static int      as_prev_len  = 0;
+static int      as_reenvio   = 0;
+
+static void http_async_finalizar(int resultado) {
+    http_cerrar();
+    as_codigo    = http_leer_codigo(as_buf, tcp_user_len);
+    as_resultado = resultado;
+    as_terminada = 1;
+    as_activa    = 0;
+}
+
+int net_http_async_iniciar(const char *host, uint16_t port, const char *ruta, char *out_buf, int max_len) {
+    if (as_activa) net_http_async_cancelar();
+    as_terminada = 0;
+    as_resultado = 0;
+    as_codigo    = 0;
+    int rc = http_conectar_y_pedir(host, port, ruta, out_buf, max_len);
+    if (rc < 0) {
+        as_resultado = rc;
+        as_terminada = 1;
+        return rc;
+    }
+    as_activa   = 1;
+    as_buf      = out_buf;
+    as_max      = max_len;
+    as_t0       = reloj_ticks();
+    as_ult_dato = as_t0;
+    as_prev_len = 0;
+    as_reenvio  = 0;
+    return 0;
+}
+
+int net_http_async_avanzar(void) {
+    if (!as_activa) return as_terminada;
+
+    /* Vaciar todo lo que haya llegado (máximo 64 vueltas para no robar tiempo al video) */
+    for (int vuelta = 0; vuelta < 64; vuelta++) {
+        net_poll();
+        if (tcp_user_len == as_prev_len) break;
+        as_prev_len = tcp_user_len;
+        as_ult_dato = reloj_ticks();
+        if (tcp_cerrado || tcp_user_len >= as_max - 1) break;
+    }
+
+    uint32_t ahora = reloj_ticks();
+    if (tcp_cerrado || tcp_user_len >= as_max - 1) {
+        http_async_finalizar(tcp_user_len);                 /* respuesta completa */
+    } else if (tcp_user_len > 0 && (ahora - as_ult_dato) > 220) {
+        http_async_finalizar(tcp_user_len);                 /* el servidor dejó de enviar */
+    } else if (ahora - as_t0 >= 1500) {
+        http_async_finalizar(tcp_user_len > 0 ? tcp_user_len : -6);   /* 15 s sin terminar */
+    } else if (tcp_user_len == 0 && !as_reenvio && (ahora - as_t0) > 350) {
+        http_reenviar_peticion();                           /* el GET se perdió: reenviar 1 vez */
+        as_reenvio = 1;
+    }
+    return as_terminada;
+}
+
+int net_http_async_activa(void) {
+    return as_activa;
+}
+
+int net_http_async_resultado(int *http_code) {
+    if (http_code) *http_code = as_codigo;
+    return as_terminada ? as_resultado : -7;
+}
+
+void net_http_async_cancelar(void) {
+    if (as_activa) http_cerrar();
+    as_activa    = 0;
+    as_terminada = 0;
+    as_resultado = -5;
 }
 
 int net_http_get(const char *host, uint16_t port, const char *ruta, char *out_buf, int max_len, int *http_code) {

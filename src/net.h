@@ -13,6 +13,14 @@ int  net_resolver_dns(const char *dominio, uint32_t *ip_out);
 int  net_http_get(const char *host, uint16_t port, const char *ruta, char *out_buf, int max_len, int *http_code);
 int  net_http_get_ex(const char *host, uint16_t port, const char *ruta, char *out_buf, int max_len, int *http_code, int cancel_esc);
 
+/* Descarga en segundo plano (una a la vez): el video baja el tramo siguiente
+ * mientras muestra el actual. Ver explicación en net.c. */
+int  net_http_async_iniciar(const char *host, uint16_t port, const char *ruta, char *out_buf, int max_len);
+int  net_http_async_avanzar(void);
+int  net_http_async_activa(void);
+int  net_http_async_resultado(int *http_code);
+void net_http_async_cancelar(void);
+
 void net_cmd_net(const char *args);
 void net_cmd_ping(const char *args);
 void net_cmd_dns(const char *args);
