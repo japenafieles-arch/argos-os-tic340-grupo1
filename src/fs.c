@@ -753,6 +753,8 @@ static int nombre_valido(const char *nombre) {
     return 1;
 }
 
+static int eliminar_o_papelera(int i, const char **err);   /* Mejora 10 */
+
 static int nodo_libre(void) {
     for (int i = 0; i < MAX_NODOS; i++)
         if (nodos[i].tipo == NODO_LIBRE) return i;
@@ -1687,11 +1689,15 @@ int fs_rma(const char *nombre) {
         kprint("Permiso denegado: archivo protegido sin permiso de escritura (w).\n");
         return -1;
     }
-    liberar_nodo(i);   /* Mejora 6: también devuelve sus bloques */
+    /* Mejora 10: el archivo va a la Papelera (se puede recuperar) */
+    const char *err = 0;
+    int r = eliminar_o_papelera(i, &err);
+    if (r < 0) { kprint("Error: "); kprint(err ? err : "no se pudo eliminar"); kprint(".\n"); return -1; }
     audit_registrar(LOG_WARN, kernel_usuario_corto(), "ELIM_ARCH", nombre);
     kprint("Archivo '");
     kprint(nombre);
-    kprint("' eliminado correctamente.\n");
+    if (r == 2) kprint("' borrado para siempre (estaba en la Papelera).\n");
+    else kprint("' enviado a la Papelera. Recupéralo con: papelera restaurar <nombre>\n");
     return 0;
 }
 
@@ -1713,17 +1719,16 @@ int fs_rme(const char *nombre) {
         kprint("Permiso denegado: directorio protegido sin permiso de escritura (w).\n");
         return -1;
     }
-    for (int j = 0; j < MAX_NODOS; j++) {
-        if (nodos[j].tipo != NODO_LIBRE && nodos[j].padre == i) {
-            kprint("Error: el directorio no está vacío. Elimina primero su contenido.\n");
-            return -1;
-        }
-    }
-    liberar_nodo(i);   /* Mejora 6: también devuelve sus bloques */
+    /* Mejora 10: la carpeta va entera a la Papelera, con todo lo que tiene
+     * dentro (antes había que vaciarla a mano). Se puede recuperar. */
+    const char *err = 0;
+    int r = eliminar_o_papelera(i, &err);
+    if (r < 0) { kprint("Error: "); kprint(err ? err : "no se pudo eliminar"); kprint(".\n"); return -1; }
     audit_registrar(LOG_WARN, kernel_usuario_corto(), "ELIM_DIR", nombre);
     kprint("Directorio '");
     kprint(nombre);
-    kprint("' eliminado correctamente.\n");
+    if (r == 2) kprint("' borrado para siempre (estaba en la Papelera).\n");
+    else kprint("' enviado a la Papelera con su contenido. Recupéralo con: papelera restaurar <nombre>\n");
     return 0;
 }
 
@@ -2089,6 +2094,330 @@ int fs_mkdir_silencioso(const char *nombre, const char **err_out) {
     return i;
 }
 
+/* ======================================================================
+ *  Mejora 10 (Clase 12: archivos y directorios): Papelera de reciclaje
+ *
+ *  Borrar ya no destruye el archivo: el nodo solo cambia de carpeta
+ *  (su campo "padre" pasa a ser la carpeta /Papelera), igual que un "mv".
+ *  Los datos y los bloques de la FAT siguen intactos, por eso se puede
+ *  recuperar. Recién al "vaciar" la papelera se liberan el nodo y sus
+ *  bloques (liberar_nodo), como hacía antes rma.
+ *
+ *  ¿Dónde se recuerda de qué carpeta vino cada cosa? En el propio nodo de
+ *  la carpeta Papelera. Un nodo de carpeta no usa su campo "datos" (4 KB),
+ *  así que ahí se guarda un índice de texto, una línea por elemento:
+ *
+ *        nombre_en_papelera <TAB> nombre_original <TAB> carpeta_original
+ *        tarea.txt          	   tarea.txt       	   /Colegio/Ingles
+ *
+ *  Es metadato del sistema de archivos guardado dentro del "inodo" de la
+ *  carpeta, y se escribe en el disco junto con el resto de la tabla.
+ * ====================================================================== */
+#define PAP_NOMBRE "Papelera"
+
+static int16_t papelera_id(int crear) {
+    int i = buscar(PAP_NOMBRE, -1);
+    if (i != -1) return nodos[i].tipo == NODO_DIR ? (int16_t)i : -1;
+    if (!crear) return -1;
+    i = nodo_libre();
+    if (i == -1) return -1;
+    nodos[i].tipo = NODO_DIR;
+    nodos[i].padre = -1;
+    nodos[i].tam = 0;
+    nodos[i].permisos = 0755;
+    nodos[i].datos[0] = '\0';                 /* índice vacío */
+    scpy(nodos[i].nombre, PAP_NOMBRE, MAX_NOMBRE);
+    primer_bloque[i] = SIN_BLOQUE;
+    marcar_sucio(i);
+    return (int16_t)i;
+}
+
+/* 1 si el nodo i está dentro de la papelera (o es la papelera) */
+static int en_papelera(int i) {
+    int16_t pap = papelera_id(0);
+    return pap != -1 && es_descendiente((int16_t)i, pap);
+}
+
+int fs_es_papelera_o_dentro(int16_t id) {
+    if (id < 0 || id >= MAX_NODOS) return 0;
+    return en_papelera(id);
+}
+
+int fs_dir_actual_es_papelera(void) {
+    int16_t pap = papelera_id(0);
+    return pap != -1 && dir_actual == pap;
+}
+
+/* Lee el campo k (0, 1 o 2) de la línea del índice que empieza en "ln" */
+static void pap_campo(const char *ln, int k, char *out, int max) {
+    int c = 0, o = 0;
+    for (int i = 0; ln[i] && ln[i] != '\n'; i++) {
+        if (ln[i] == '\t') { c++; continue; }
+        if (c == k && o < max - 1) out[o++] = ln[i];
+    }
+    out[o] = '\0';
+}
+
+/* Busca en el índice la línea del elemento "nombre". Devuelve su inicio o -1 */
+static int pap_buscar_linea(int16_t pap, const char *nombre) {
+    const char *d = nodos[pap].datos;
+    int i = 0;
+    while (d[i]) {
+        char n[MAX_NOMBRE];
+        pap_campo(d + i, 0, n, sizeof(n));
+        if (scmp(n, nombre) == 0) return i;
+        while (d[i] && d[i] != '\n') i++;
+        if (d[i] == '\n') i++;
+    }
+    return -1;
+}
+
+static void pap_quitar_linea(int16_t pap, int ini) {
+    char *d = nodos[pap].datos;
+    int fin = ini;
+    while (d[fin] && d[fin] != '\n') fin++;
+    if (d[fin] == '\n') fin++;
+    int k = ini;
+    while (d[fin]) d[k++] = d[fin++];
+    d[k] = '\0';
+    marcar_sucio(pap);
+}
+
+/* Quita del índice las líneas cuyo elemento ya no está en la papelera */
+static void pap_limpiar_indice(int16_t pap) {
+    char *d = nodos[pap].datos;
+    int i = 0;
+    while (d[i]) {
+        char n[MAX_NOMBRE];
+        pap_campo(d + i, 0, n, sizeof(n));
+        if (buscar(n, pap) == -1) { pap_quitar_linea(pap, i); continue; }
+        while (d[i] && d[i] != '\n') i++;
+        if (d[i] == '\n') i++;
+    }
+}
+
+/* "nota.txt" ocupado en "dir" -> "nota_2.txt", "nota_3.txt"... */
+static void nombre_libre_en(int16_t dir, const char *base, char *out) {
+    scpy(out, base, MAX_NOMBRE);
+    if (buscar(out, dir) == -1) return;
+    int largo = slen(base), punto = -1;
+    for (int k = largo - 1; k > 0; k--) if (base[k] == '.') { punto = k; break; }
+    if (punto < 0) punto = largo;
+    for (int n = 2; n < 100; n++) {
+        char suf[4] = { '_', (char)('0' + (n >= 10 ? n / 10 : n)), (char)(n >= 10 ? '0' + n % 10 : '\0'), '\0' };
+        int ls = slen(suf), lext = largo - punto;
+        int cabe = MAX_NOMBRE - 1 - ls - lext;
+        int corte = punto < cabe ? punto : cabe;
+        int p = 0;
+        for (int k = 0; k < corte; k++) out[p++] = base[k];
+        for (int k = 0; suf[k]; k++) out[p++] = suf[k];
+        for (int k = punto; k < largo; k++) out[p++] = base[k];
+        out[p] = '\0';
+        if (buscar(out, dir) == -1) return;
+    }
+}
+
+/* Mueve el nodo i a la papelera. 0 = bien, -1 = error (en *err) */
+static int mover_a_papelera(int i, const char **err) {
+    int16_t pap = papelera_id(1);
+    if (pap == -1) {
+        if (err) *err = "No hay espacio para crear la Papelera (128/128)";
+        return -1;
+    }
+    if (i == pap) {
+        if (err) *err = "La Papelera no se borra: usa 'Vaciar papelera'";
+        return -1;
+    }
+    char ruta[72];
+    int p = 0;
+    ruta_str_rec(nodos[i].padre, ruta, &p, (int)sizeof(ruta));
+    ruta[p] = '\0';
+    if (p == 0) { ruta[0] = '/'; ruta[1] = '\0'; }
+
+    char nuevo[MAX_NOMBRE];
+    nombre_libre_en(pap, nodos[i].nombre, nuevo);
+
+    /* Añadir la línea al índice (si no cabe, la papelera está llena) */
+    char *d = nodos[pap].datos;
+    int ld = slen(d);
+    int necesita = slen(nuevo) + slen(nodos[i].nombre) + slen(ruta) + 3;
+    if (ld + necesita >= MAX_DATOS - 1) {
+        pap_limpiar_indice(pap);
+        ld = slen(d);
+        if (ld + necesita >= MAX_DATOS - 1) {
+            if (err) *err = "La Papelera está llena: vacíala primero";
+            return -1;
+        }
+    }
+    const char *partes[3] = { nuevo, nodos[i].nombre, ruta };
+    for (int k = 0; k < 3; k++) {
+        for (int c = 0; partes[k][c]; c++) d[ld++] = partes[k][c];
+        d[ld++] = (k < 2) ? '\t' : '\n';
+    }
+    d[ld] = '\0';
+
+    /* El "borrado": solo cambian el nombre y la carpeta padre del nodo */
+    scpy(nodos[i].nombre, nuevo, MAX_NOMBRE);
+    nodos[i].padre = pap;
+    marcar_sucio(i);
+    marcar_sucio(pap);
+    audit_registrar(LOG_WARN, kernel_usuario_corto(), "PAPELERA", nuevo);
+    return 0;
+}
+
+/* Borra para siempre el nodo i y todo lo que tenga dentro */
+static int borrar_para_siempre(int i) {
+    int n = 0;
+    if (nodos[i].tipo == NODO_DIR) {
+        for (int j = 0; j < MAX_NODOS; j++)
+            if (nodos[j].tipo != NODO_LIBRE && nodos[j].padre == i && j != i) n += borrar_para_siempre(j);
+    }
+    liberar_nodo(i);   /* devuelve el nodo y sus bloques de la FAT */
+    return n + 1;
+}
+
+/* Lista lo que hay en la papelera con su carpeta original */
+int fs_papelera_listar(fs_papelera_item_t *out, int max_out) {
+    int16_t pap = papelera_id(0);
+    if (pap == -1) return 0;
+    int n = 0;
+    for (int i = 0; i < MAX_NODOS && n < max_out; i++) {
+        if (nodos[i].tipo == NODO_LIBRE || nodos[i].padre != pap) continue;
+        fs_papelera_item_t *it = &out[n++];
+        it->id = (int16_t)i;
+        it->tipo = nodos[i].tipo;
+        it->tam = nodos[i].tam;
+        scpy(it->nombre, nodos[i].nombre, MAX_NOMBRE);
+        int ln = pap_buscar_linea(pap, nodos[i].nombre);
+        if (ln >= 0) {
+            pap_campo(nodos[pap].datos + ln, 1, it->original, MAX_NOMBRE);
+            pap_campo(nodos[pap].datos + ln, 2, it->carpeta, sizeof(it->carpeta));
+        } else {
+            scpy(it->original, nodos[i].nombre, MAX_NOMBRE);
+            scpy(it->carpeta, "/", sizeof(it->carpeta));
+        }
+        it->elementos = 0;
+        if (nodos[i].tipo == NODO_DIR)
+            for (int j = 0; j < MAX_NODOS; j++)
+                if (nodos[j].tipo != NODO_LIBRE && j != i && es_descendiente((int16_t)j, (int16_t)i)) it->elementos++;
+    }
+    return n;
+}
+
+/* Devuelve el elemento a su carpeta. En *destino deja la ruta final. */
+int fs_papelera_restaurar(const char *nombre, char *destino, int max_dest, const char **err) {
+    if (rol_actual == ROL_INVITADO) {
+        if (err) *err = "Modo Invitado: solo tienes permiso de lectura";
+        return -1;
+    }
+    int16_t pap = papelera_id(0);
+    int i = (pap == -1) ? -1 : buscar(nombre, pap);
+    if (i == -1) {
+        if (err) *err = "Ese elemento no está en la Papelera";
+        return -1;
+    }
+    char original[MAX_NOMBRE], carpeta[72];
+    int ln = pap_buscar_linea(pap, nombre);
+    if (ln >= 0) {
+        pap_campo(nodos[pap].datos + ln, 1, original, sizeof(original));
+        pap_campo(nodos[pap].datos + ln, 2, carpeta, sizeof(carpeta));
+    } else {
+        scpy(original, nombre, MAX_NOMBRE);
+        scpy(carpeta, "/", sizeof(carpeta));
+    }
+    if (!original[0]) scpy(original, nombre, MAX_NOMBRE);
+
+    /* ¿Sigue existiendo la carpeta original? Si no, va a la raíz. */
+    int16_t dest = -1;
+    uint8_t tipo = NODO_DIR;
+    int a_raiz = 0;
+    if (fs_buscar_ruta(carpeta, &dest, &tipo) != 0 || tipo != NODO_DIR || en_papelera(dest)) {
+        dest = -1;
+        a_raiz = 1;
+    }
+    char final[MAX_NOMBRE];
+    nombre_libre_en(dest, original, final);
+
+    scpy(nodos[i].nombre, final, MAX_NOMBRE);
+    nodos[i].padre = dest;
+    marcar_sucio(i);
+    if (ln >= 0) pap_quitar_linea(pap, ln);
+    audit_registrar(LOG_INFO, kernel_usuario_corto(), "RESTAURAR", final);
+
+    if (destino && max_dest > 1) {
+        int p = 0;
+        ruta_str_rec(dest, destino, &p, max_dest);
+        if (p < max_dest - 1) destino[p++] = '/';
+        for (int k = 0; final[k] && p < max_dest - 1; k++) destino[p++] = final[k];
+        destino[p] = '\0';
+    }
+    if (err) *err = a_raiz ? "Su carpeta ya no existía: quedó en la raíz (/)" : 0;
+    return 0;
+}
+
+/* Borra para siempre un elemento de la papelera (solo Administrador) */
+int fs_papelera_borrar(const char *nombre, const char **err) {
+    if (rol_actual != ROL_ADMIN) {
+        if (err) *err = "Solo el Administrador puede borrar para siempre";
+        return -1;
+    }
+    int16_t pap = papelera_id(0);
+    int i = (pap == -1) ? -1 : buscar(nombre, pap);
+    if (i == -1) {
+        if (err) *err = "Ese elemento no está en la Papelera";
+        return -1;
+    }
+    int ln = pap_buscar_linea(pap, nombre);
+    borrar_para_siempre(i);
+    if (ln >= 0) pap_quitar_linea(pap, ln);
+    audit_registrar(LOG_WARN, kernel_usuario_corto(), "ELIM_DEF", nombre);
+    return 0;
+}
+
+/* Vacía la papelera. Devuelve cuántos nodos se liberaron (o -1) */
+int fs_papelera_vaciar(const char **err) {
+    if (rol_actual != ROL_ADMIN) {
+        if (err) *err = "Solo el Administrador puede vaciar la Papelera";
+        return -1;
+    }
+    int16_t pap = papelera_id(0);
+    if (pap == -1) return 0;
+    int n = 0;
+    for (int i = 0; i < MAX_NODOS; i++)
+        if (nodos[i].tipo != NODO_LIBRE && nodos[i].padre == pap) n += borrar_para_siempre(i);
+    nodos[pap].datos[0] = '\0';
+    marcar_sucio(pap);
+    audit_registrar(LOG_WARN, kernel_usuario_corto(), "VACIAR_PAP", "Papelera vaciada");
+    return n;
+}
+
+/* Cuántos elementos (nodos) ocupa la papelera */
+int fs_papelera_ocupacion(void) {
+    int16_t pap = papelera_id(0);
+    if (pap == -1) return 0;
+    int n = 0;
+    for (int j = 0; j < MAX_NODOS; j++)
+        if (nodos[j].tipo != NODO_LIBRE && j != pap && es_descendiente((int16_t)j, pap)) n++;
+    return n;
+}
+
+/* Elimina "nombre" de la carpeta actual: a la papelera, o para siempre si
+ * ya estaba dentro de ella. 1 = a la papelera, 2 = para siempre, -1 = error */
+static int eliminar_o_papelera(int i, const char **err) {
+    if (en_papelera(i)) {
+        int16_t pap = papelera_id(0);
+        if (i == pap) {
+            if (err) *err = "La Papelera no se borra: usa 'papelera vaciar'";
+            return -1;
+        }
+        int ln = (nodos[i].padre == pap) ? pap_buscar_linea(pap, nodos[i].nombre) : -1;
+        borrar_para_siempre(i);
+        if (ln >= 0) pap_quitar_linea(pap, ln);
+        return 2;
+    }
+    return mover_a_papelera(i, err) == 0 ? 1 : -1;
+}
+
 int fs_eliminar_silencioso(const char *nombre, const char **err_out) {
     if (rol_actual == ROL_INVITADO) {
         audit_registrar(LOG_ALERT, kernel_usuario_corto(), "DENEGADO", "Invitado intento eliminar");
@@ -2113,19 +2442,12 @@ int fs_eliminar_silencioso(const char *nombre, const char **err_out) {
         if (err_out) *err_out = "Elemento protegido (sin permiso de escritura)";
         return -1;
     }
-    if (nodos[i].tipo == NODO_DIR) {
-        for (int j = 0; j < MAX_NODOS; j++) {
-            if (nodos[j].tipo != NODO_LIBRE && nodos[j].padre == i) {
-                if (err_out) *err_out = "La carpeta no está vacía. Vacíala primero";
-                return -1;
-            }
-        }
-        audit_registrar(LOG_WARN, kernel_usuario_corto(), "ELIM_DIR", nombre);
-    } else {
-        audit_registrar(LOG_WARN, kernel_usuario_corto(), "ELIM_ARCH", nombre);
-    }
-    liberar_nodo(i);   /* Mejora 6: también devuelve sus bloques */
-    return 0;
+    /* Mejora 10: a la Papelera (1) o, si ya estaba en ella, para siempre (2) */
+    int era_dir = (nodos[i].tipo == NODO_DIR);
+    int r = eliminar_o_papelera(i, err_out);
+    if (r < 0) return -1;
+    audit_registrar(LOG_WARN, kernel_usuario_corto(), era_dir ? "ELIM_DIR" : "ELIM_ARCH", nombre);
+    return r;
 }
 
 /* Depuración: lo llama detener() (mem.c) cuando el sistema cae por una

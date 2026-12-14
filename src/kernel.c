@@ -1030,7 +1030,7 @@ static const char * const lista_comandos[] = {
     "echo", "edit", "ejecutar", "find", "guardar", "help", "hora", "http",
     "inicio", "juegos", "kbd", "limpiar", "log", "logo", "logout", "ls",
     "mem", "menu", "mkdir", "monitor", "mv", "net", "ping", "pomodoro",
-    "proc", "ps", "pwd", "reboot", "recordar", "recordatorios", "reiniciar", "rendimiento", "rma", "rme", "run",
+    "papelera", "proc", "ps", "pwd", "reboot", "restaurar", "recordar", "recordatorios", "reiniciar", "rendimiento", "rma", "rme", "run",
     "save", "sched", "scholar", "servidor", "sh", "shutdown", "sleep", "snake", "stat",
     "suspend", "suspender", "sysinfo", "tareas", "teclado", "tema", "timer",
     "top", "touch", "tree", "uptime", "users", "usuarios", "web", "whoami", "write",
@@ -1575,7 +1575,8 @@ static void mostrar_ayuda(void) {
     ayuda_linea("cp / mv <or> <dst>", "Copia archivos (cp) o renombra/mueve (mv)");
     ayuda_linea("find/stat/df/bloques", "Busca, ficha de inodo, espacio y cadena FAT");
     ayuda_linea("chmod <modo> <nom>", "Cambia permisos (solo Administrador)");
-    ayuda_linea("rma / rme <nombre>", "Elimina archivo (rma) o directorio vacío (rme)");
+    ayuda_linea("rma / rme <nombre>", "Envía a la Papelera un archivo (rma) o carpeta (rme)");
+    ayuda_linea("papelera [restaurar|borrar|vaciar]", "Ver y recuperar lo borrado");
     ayuda_linea("save / autoguardado", "Guarda solo lo modificado; autoguardado [on|off|s]");
     ayuda_linea("date [tz] / uptime", "Reloj real CMOS/RTC y tics del timer PIT (IRQ0)");
     ayuda_linea("ps / proc demo", "Tabla PCB (ps [pcb <id>]) y cambio de contexto real");
@@ -1681,6 +1682,46 @@ static void cmd_tema(const char *arg) {
     kernel_guardar_prefs();
     barra_titulo("ARGOS - SISTEMA OPERATIVO");
     kprint("Tema actualizado y guardado: "); kprint(kernel_tema_nombre()); kprint("\n");
+}
+
+/* Mejora 10: papelera de reciclaje desde la consola */
+static void cmd_papelera(const char *arg) {
+    while (*arg == ' ') arg++;
+    const char *err = 0;
+    if (arg[0] == '\0') {
+        static fs_papelera_item_t it[32];
+        int n = fs_papelera_listar(it, 32);
+        kset_color(0x0D); kprint("=== Papelera de reciclaje ===\n"); kset_color(0x07);
+        if (n == 0) { kprint("  (vacía)\n"); return; }
+        for (int i = 0; i < n; i++) {
+            kset_color(it[i].tipo == NODO_DIR ? 0x0B : 0x0F);
+            kprint("  "); kprint_pad(it[i].nombre, 26);
+            kset_color(0x08); kprint(" venía de "); kprint(it[i].carpeta);
+            if (it[i].tipo == NODO_DIR && it[i].elementos > 0) {
+                kprint("  ("); kprint_dec((uint32_t)it[i].elementos); kprint(" dentro)");
+            }
+            kprint("\n");
+        }
+        kset_color(0x07);
+        kprint("Uso: papelera restaurar <nombre> | papelera borrar <nombre> | papelera vaciar\n");
+        return;
+    }
+    if (prefijo_de(arg, "restaurar ")) {
+        char dest[80];
+        if (fs_papelera_restaurar(arg + 10, dest, sizeof(dest), &err) == 0) {
+            kset_color(0x0A); kprint("Recuperado en "); kprint(dest); kprint("\n"); kset_color(0x07);
+            if (err) { kset_color(0x0E); kprint(err); kprint("\n"); kset_color(0x07); }
+        } else { kprint("Error: "); kprint(err ? err : "no se pudo"); kprint("\n"); }
+    } else if (prefijo_de(arg, "borrar ")) {
+        if (fs_papelera_borrar(arg + 7, &err) == 0) kprint("Borrado para siempre.\n");
+        else { kprint("Error: "); kprint(err ? err : "no se pudo"); kprint("\n"); }
+    } else if (igual(arg, "vaciar")) {
+        int n = fs_papelera_vaciar(&err);
+        if (n >= 0) { kprint("Papelera vaciada: "); kprint_dec((uint32_t)n); kprint(" nodo(s) liberados.\n"); }
+        else { kprint("Error: "); kprint(err ? err : "no se pudo"); kprint("\n"); }
+    } else {
+        kprint("Uso: papelera | papelera restaurar <nombre> | papelera borrar <nombre> | papelera vaciar\n");
+    }
 }
 
 static void ejecutar_menu_interactivo(void) {
@@ -1999,6 +2040,14 @@ static void ejecutar_comando_simple(const char *linea_in) {
     else if (igual(cmd, "web") || igual(cmd, "navegador")) navegador_cmd(arg);   /* Modulo 10 */
     else if (igual(cmd, "servidor")) servidor_web_cmd(arg);   /* Modulo 11 */
     else if (igual(cmd, "descargas")) descargas_cmd(arg);     /* Mejora 9 */
+    else if (igual(cmd, "papelera")) cmd_papelera(arg);       /* Mejora 10 */
+    else if (igual(cmd, "restaurar")) {                       /* Mejora 10: atajo */
+        char a2[80] = "restaurar ";
+        int p = 10;
+        for (int i = 0; arg[i] && p < 78; i++) a2[p++] = arg[i];
+        a2[p] = '\0';
+        cmd_papelera(a2);
+    }
     else if (igual(cmd, "descargar")) descargar_cmd(arg);     /* Mejora 9 */
     else if (igual(cmd, "bd")) bd_cmd(arg);                   /* Mejora 7 */
     else if (igual(cmd, "kbd") || igual(cmd, "teclado")) teclado_cmd_kbd(arg);

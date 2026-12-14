@@ -65,6 +65,11 @@ static char          visor_buf[MAX_ARCHIVO];   /* Mejora 6: hasta 32 KB */
 
 static int u_slen(const char *s) { int n = 0; while (s[n]) n++; return n; }
 
+static int u_igual(const char *a, const char *b) {
+    while (*a && *a == *b) { a++; b++; }
+    return *a == *b;
+}
+
 static void u_scpy(char *d, const char *s, int max) {
     int i = 0;
     while (i < max - 1 && s && s[i]) { d[i] = s[i]; i++; }
@@ -444,6 +449,131 @@ static void ui_buscar_archivos(void) {
     }
 }
 
+/* ---------- Mejora 10: Papelera de reciclaje ----------
+ * Muestra lo que se borró, de qué carpeta vino, y permite devolverlo
+ * (R o Enter), borrarlo para siempre (D) o vaciar todo (V). */
+static fs_papelera_item_t pap_items[MAX_HITS_UI];
+
+void ui_papelera(void) {
+    int sel = 0, scroll = 0;
+    char aviso[80] = "";
+    while (1) {
+        int total = fs_papelera_listar(pap_items, MAX_HITS_UI);
+        if (sel >= total) sel = total > 0 ? total - 1 : 0;
+        if (sel < scroll) scroll = sel;
+        if (sel >= scroll + 12) scroll = sel - 11;
+
+        kvga_barra_titulo("ARGOS - PAPELERA DE RECICLAJE");
+        kvga_limpiar_area(1, 23, kcol_fondo());
+        kvga_texto_en(2, 2, kcol_titulo(), "Lo que borras llega aquí. Puedes devolverlo a su carpeta.");
+        char n_s[12], o_s[12];
+        u_uint_str((uint32_t)total, n_s);
+        u_uint_str((uint32_t)fs_papelera_ocupacion(), o_s);
+        kvga_texto_en(2, 3, kcol_tenue(), "En la papelera: ");
+        kvga_texto_en(18, 3, kcol_dato(), n_s);
+        kvga_texto_en(18 + u_slen(n_s), 3, kcol_tenue(), " elemento(s), ocupan ");
+        kvga_texto_en(39 + u_slen(n_s), 3, kcol_dato(), o_s);
+        kvga_texto_en(39 + u_slen(n_s) + u_slen(o_s), 3, kcol_tenue(), " de los 128 lugares del disco");
+
+        kvga_dibujar_caja(2, 5, 76, 15, kcol_fondo(), kcol_acento());
+        kvga_texto_en(4, 6, kcol_acento(), "NOMBRE                       TIPO       VENÍA DE");
+        if (total == 0) {
+            kvga_texto_en(20, 11, kcol_ok(), "La papelera está vacía. ¡Nada que recuperar!");
+            kvga_texto_en(14, 13, kcol_tenue(), "Cuando borres algo en Mis Archivos, aparecerá aquí.");
+        }
+        for (int r = 0; r < 12 && scroll + r < total; r++) {
+            int idx = scroll + r, y = 7 + r;
+            fs_papelera_item_t *it = &pap_items[idx];
+            uint8_t col = (idx == sel) ? kcol_sel() : kcol_fondo();
+            char bg[75];
+            for (int c = 0; c < 74; c++) bg[c] = ' ';
+            bg[74] = '\0';
+            kvga_texto_en(3, y, col, bg);
+            kvga_texto_en(4, y, idx == sel ? col : kcol_dato(), it->original);
+            char tipo[20];
+            if (it->tipo == NODO_DIR) {
+                u_scpy(tipo, "Carpeta", sizeof(tipo));
+                if (it->elementos > 0) {
+                    char e[12];
+                    u_uint_str((uint32_t)it->elementos, e);
+                    u_scpy(tipo, "Carp. (", sizeof(tipo));
+                    int p = u_slen(tipo);
+                    for (int k = 0; e[k] && p < 17; k++) tipo[p++] = e[k];
+                    tipo[p++] = ')';
+                    tipo[p] = '\0';
+                }
+            } else {
+                u_scpy(tipo, "Archivo", sizeof(tipo));
+            }
+            kvga_texto_en(33, y, idx == sel ? col : kcol_acento(), tipo);
+            kvga_texto_en(44, y, idx == sel ? col : kcol_tenue(), it->carpeta);
+        }
+
+        if (total > 0) {
+            fs_papelera_item_t *it = &pap_items[sel];
+            kvga_texto_en(2, 21, kcol_acento(), "Se devolverá a: ");
+            char dest[110];
+            u_scpy(dest, it->carpeta, sizeof(dest));
+            int p = u_slen(dest);
+            if (p > 1 && p < 100) dest[p++] = '/';
+            for (int k = 0; it->original[k] && p < 108; k++) dest[p++] = it->original[k];
+            dest[p] = '\0';
+            kvga_texto_en(18, 21, kcol_dato(), dest);
+        }
+
+        if (aviso[0]) { barra_inferior(aviso, 1); aviso[0] = '\0'; }
+        else barra_inferior(total ? "Enter o R: Recuperar | D: Borrar para siempre | V: Vaciar todo | ESC: Volver"
+                                  : "ESC: Volver", 0);
+        kset_cursor(3, total ? 7 + (sel - scroll) : 24);
+
+        int k = teclado_getkey();
+        if (k == KEY_ESC || k == 'q' || k == 'Q') break;
+        else if (k == KEY_UP && total) sel = (sel + total - 1) % total;
+        else if (k == KEY_DOWN && total) sel = (sel + 1) % total;
+        else if ((k == KEY_ENTER || k == 'r' || k == 'R') && total) {
+            char dest[80];
+            const char *err = 0;
+            if (fs_papelera_restaurar(pap_items[sel].nombre, dest, sizeof(dest), &err) == 0) {
+                u_scpy(aviso, "Recuperado en ", sizeof(aviso));
+                int p = u_slen(aviso);
+                for (int i = 0; dest[i] && p < 70; i++) aviso[p++] = dest[i];
+                aviso[p] = '\0';
+                if (err) u_scpy(aviso, err, sizeof(aviso));
+            } else {
+                u_scpy(aviso, err ? err : "No se pudo recuperar.", sizeof(aviso));
+            }
+        } else if ((k == 'd' || k == 'D' || k == KEY_DEL) && total) {
+            if (fs_get_rol() != ROL_ADMIN) {
+                u_scpy(aviso, "Solo el Administrador puede borrar para siempre.", sizeof(aviso));
+            } else if (popup_confirmar("¿Borrar PARA SIEMPRE? No se podrá recuperar.", pap_items[sel].original)) {
+                const char *err = 0;
+                if (fs_papelera_borrar(pap_items[sel].nombre, &err) == 0)
+                    u_scpy(aviso, "Borrado para siempre. Pulsa Guardar en el menú para llevarlo al disco.", sizeof(aviso));
+                else u_scpy(aviso, err ? err : "No se pudo borrar.", sizeof(aviso));
+            }
+        } else if ((k == 'v' || k == 'V') && total) {
+            if (fs_get_rol() != ROL_ADMIN) {
+                u_scpy(aviso, "Solo el Administrador puede vaciar la papelera.", sizeof(aviso));
+            } else if (popup_confirmar("¿Vaciar la papelera? Todo se borrará para siempre.", "")) {
+                const char *err = 0;
+                int n = fs_papelera_vaciar(&err);
+                if (n >= 0) {
+                    char ns[12];
+                    u_uint_str((uint32_t)n, ns);
+                    u_scpy(aviso, "Papelera vaciada: se liberaron ", sizeof(aviso));
+                    int p = u_slen(aviso);
+                    for (int i = 0; ns[i]; i++) aviso[p++] = ns[i];
+                    aviso[p] = '\0';
+                    int q = u_slen(aviso);
+                    const char *fin = " lugares del disco.";
+                    for (int i = 0; fin[i] && q < 78; i++) aviso[q++] = fin[i];
+                    aviso[q] = '\0';
+                } else u_scpy(aviso, err ? err : "No se pudo vaciar.", sizeof(aviso));
+            }
+        }
+    }
+}
+
 /* ---------- Explorador Visual de Archivos y Carpetas ---------- */
 void ui_explorador_archivos(void) {
     int sel = 0;
@@ -565,7 +695,10 @@ void ui_explorador_archivos(void) {
             } else {
                 int fi = en_raiz ? sel : (sel - 1);
                 fs_item_t *it = &exp_items[fi];
-                if (it->tipo == NODO_DIR) {
+                if (it->tipo == NODO_DIR && en_raiz && it->id >= 0 && fs_es_papelera_o_dentro(it->id) &&
+                    u_igual(it->nombre, "Papelera")) {
+                    ui_papelera();               /* Mejora 10: la papelera tiene su pantalla */
+                } else if (it->tipo == NODO_DIR) {
                     if (fs_cd(it->nombre) == 0) {
                         sel = 0; scroll = 0;
                     } else {
@@ -670,14 +803,23 @@ void ui_explorador_archivos(void) {
             if (total == 0 || (!en_raiz && sel == 0)) continue;
             int fi = en_raiz ? sel : (sel - 1);
             fs_item_t *it = &exp_items[fi];
-            if (fs_get_rol() != ROL_ADMIN) {
+            /* Mejora 10: borrar envía a la Papelera; dentro de ella, borra
+             * para siempre. Por eso la pregunta cambia según dónde estás. */
+            int en_pap = fs_es_papelera_o_dentro(it->id);
+            if (en_pap && en_raiz && it->tipo == NODO_DIR && u_igual(it->nombre, "Papelera")) {
+                u_scpy(aviso, "La Papelera no se borra. Ábrela con Enter y pulsa V para vaciarla.", sizeof(aviso));
+            } else if (fs_get_rol() != ROL_ADMIN) {
                 const char *err = 0;
                 fs_eliminar_silencioso(it->nombre, &err);
                 u_scpy(aviso, err ? err : "Sin permiso para eliminar.", sizeof(aviso));
-            } else if (popup_confirmar("¿Seguro que deseas eliminar este elemento?", it->nombre)) {
+            } else if (popup_confirmar(en_pap ? "¿Borrar PARA SIEMPRE? No se podrá recuperar."
+                                              : "¿Enviar a la Papelera? (se puede recuperar)", it->nombre)) {
                 const char *err = 0;
-                if (fs_eliminar_silencioso(it->nombre, &err) == 0) {
-                    u_scpy(aviso, "Elemento eliminado. Pulsa G para guardar en disco.", sizeof(aviso));
+                int r = fs_eliminar_silencioso(it->nombre, &err);
+                if (r == 1) {
+                    u_scpy(aviso, "Enviado a la Papelera. Si te equivocaste, recupéralo desde allí.", sizeof(aviso));
+                } else if (r == 2) {
+                    u_scpy(aviso, "Borrado para siempre. Pulsa G para guardar en disco.", sizeof(aviso));
                 } else {
                     u_scpy(aviso, err ? err : "No se pudo eliminar.", sizeof(aviso));
                 }

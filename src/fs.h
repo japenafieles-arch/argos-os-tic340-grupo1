@@ -94,7 +94,7 @@ int fs_mkdir_silencioso(const char *nombre, const char **err_out);
 int fs_renombrar_silencioso(const char *origen, const char *nuevo_nombre, const char **err_out);
 int fs_copiar_silencioso(const char *origen, const char *destino, const char **err_out);
 int fs_mover_silencioso(const char *origen, const char *destino, const char **err_out);
-int fs_eliminar_silencioso(const char *nombre, const char **err_out);
+int fs_eliminar_silencioso(const char *nombre, const char **err_out);   /* 1 = a la Papelera, 2 = para siempre */
 int fs_save_silencioso(const char **err_out);
 int fs_guardado_emergencia(const char **err_out);   /* Depuración: al caer el sistema */
 int fs_buscar_resultados(const char *patron, fs_find_hit_t *out, int max_out);
@@ -130,5 +130,24 @@ int16_t fs_dir_raiz(const char *nombre, int crear, const char **err_out);
 int  fs_leer_en_dir(int16_t dir, const char *nombre, char *out, int max_len);
 int  fs_guardar_en_dir(int16_t dir, const char *nombre, const char *texto, const char **err_out);
 int  fs_borrar_en_dir(int16_t dir, const char *nombre, const char **err_out);
+
+/* Mejora 10: Papelera de reciclaje (carpeta /Papelera) */
+typedef struct {
+    int16_t  id;
+    uint8_t  tipo;
+    uint32_t tam;
+    int      elementos;            /* si es carpeta: cuántos tiene dentro */
+    char     nombre[MAX_NOMBRE];   /* nombre dentro de la papelera */
+    char     original[MAX_NOMBRE]; /* nombre que tenía */
+    char     carpeta[72];          /* carpeta de donde vino */
+} fs_papelera_item_t;
+
+int  fs_papelera_listar(fs_papelera_item_t *out, int max_out);
+int  fs_papelera_restaurar(const char *nombre, char *destino, int max_dest, const char **err);
+int  fs_papelera_borrar(const char *nombre, const char **err);
+int  fs_papelera_vaciar(const char **err);
+int  fs_papelera_ocupacion(void);
+int  fs_es_papelera_o_dentro(int16_t id);
+int  fs_dir_actual_es_papelera(void);
 
 #endif
