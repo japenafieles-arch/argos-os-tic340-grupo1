@@ -206,6 +206,10 @@ static int pedir_texto(const char *titulo, const char *etiqueta, char *buf, int 
 static int cargar_pantalla(const char *id, const char *url_escrita, int pant, int pdf) {
     char ruta[320], tmp[240], num[12];
     int p = 0;
+    /* Depuración: si la pasarela no mandó el identificador de la página
+     * y tampoco hay dirección escrita, antes se leía un puntero nulo y el
+     * sistema se detenía con "Fallo de página". Ahora solo falla la carga. */
+    if ((!id || !id[0]) && !url_escrita) return -1;
     const char *base = "/web/read?";
     for (int i = 0; base[i]; i++) ruta[p++] = base[i];
     if (id && id[0]) {
