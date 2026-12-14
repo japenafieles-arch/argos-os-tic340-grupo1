@@ -102,4 +102,13 @@ int  fs_guardar_prefs(uint8_t kbd, int8_t tz, uint8_t tema);
 void fs_autoguardado_tick(void);
 void fs_cmd_autoguardado(const char *args);
 
+/* Módulo 11: servidor web (rutas completas desde la raíz) */
+int  fs_buscar_ruta(const char *ruta, int16_t *id_out, uint8_t *tipo_out);
+const char *fs_datos_nodo(int16_t id, uint32_t *tam, uint16_t *permisos);
+int  fs_listar_hijos(int16_t padre, fs_item_t *out, int max_out);
+void fs_ruta_de_nodo(int16_t id, char *out, int max_len);
+int  fs_archivos_con_extension(const char *ext, int16_t *ids, int max_out);
+int16_t fs_dir_actual_id(void);
+int16_t fs_padre_de_nodo(int16_t id);
+
 #endif

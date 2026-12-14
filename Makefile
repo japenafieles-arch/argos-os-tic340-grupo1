@@ -45,7 +45,7 @@ endif
 # --- Archivos ---------------------------------------------------------------
 # El orden es el mismo que en el comando "ld" original.
 ASM_SRCS := boot.s cpu.s
-C_SRCS   := reloj.c proc.c audit.c pci.c e1000.c net.c scholar.c youtube.c navegador.c \
+C_SRCS   := reloj.c proc.c audit.c pci.c e1000.c net.c scholar.c youtube.c navegador.c servidor_web.c \
             monitor.c apps.c juegos.c ui.c teclado.c ata.c fs.c mem.c tuberia.c recordatorio.c kernel.c
 
 OBJS := $(addprefix $(BUILD_DIR)/,$(ASM_SRCS:.s=.o) $(C_SRCS:.c=.o))
@@ -115,7 +115,8 @@ paquete: $(ISO)
 	rm -rf $(PAQUETE) $(PAQUETE).zip
 	mkdir -p $(PAQUETE)
 	cp $(ISO) nube/argos_scholar_gateway.py nube/windows/Instalar_ArgosOS.bat \
-	   nube/windows/instalar_argos.ps1 nube/windows/LEEME.txt nube/iniciar_pasarela.bat $(PAQUETE)/
+	   nube/windows/instalar_argos.ps1 nube/windows/LEEME.txt nube/iniciar_pasarela.bat \
+	   nube/windows/Activar_servidor_web.bat nube/windows/activar_servidor_web.ps1 $(PAQUETE)/
 	cd $(BUILD_DIR) && zip -qr ArgosOS_Windows.zip ArgosOS_Windows
 	@echo "Listo: $(PAQUETE).zip (descomprimir y doble clic en Instalar_ArgosOS.bat)"
 

@@ -2039,3 +2039,105 @@ int fs_guardar_raiz_archivo(const char *nombre, const char *contenido, const cha
     marcar_sucio(idx);
     return 0;
 }
+
+/* ==================== Módulo 11: acceso para el servidor web ====================
+ * El servidor web (servidor_web.c) no usa la "carpeta actual" del usuario:
+ * cada dirección que pide el navegador es una ruta completa desde la raíz,
+ * por ejemplo "/Prueba.html" o "/web/estilos.css". Estas funciones recorren
+ * el árbol de nodos de TIC340FS (campo padre) para encontrar el archivo. */
+
+/* Busca una ruta absoluta. La raíz se devuelve como id -1 y tipo NODO_DIR.
+ * Devuelve 0 si existe, -1 si no existe. Ignora "/" repetidas. */
+int fs_buscar_ruta(const char *ruta, int16_t *id_out, uint8_t *tipo_out) {
+    int16_t actual = -1;                 /* empezamos en la raíz */
+    uint8_t tipo = NODO_DIR;
+    char parte[MAX_NOMBRE];
+    int k = 0;
+    while (1) {
+        char c = *ruta;
+        if (c == '/' || c == '\0') {
+            if (k > 0) {                 /* terminó un nombre: bajar un nivel */
+                parte[k] = '\0';
+                if (tipo != NODO_DIR) return -1;     /* "archivo/otra" no existe */
+                int i = buscar(parte, actual);
+                if (i == -1) return -1;
+                actual = (int16_t)i;
+                tipo = nodos[i].tipo;
+                k = 0;
+            }
+            if (c == '\0') break;
+        } else {
+            if (k >= MAX_NOMBRE - 1) return -1;      /* nombre demasiado largo */
+            parte[k++] = c;
+        }
+        ruta++;
+    }
+    if (id_out) *id_out = actual;
+    if (tipo_out) *tipo_out = tipo;
+    return 0;
+}
+
+/* Datos de un archivo (solo lectura). Devuelve NULL si el id no es archivo. */
+const char *fs_datos_nodo(int16_t id, uint32_t *tam, uint16_t *permisos) {
+    if (id < 0 || id >= MAX_NODOS || nodos[id].tipo != NODO_ARCH) return 0;
+    if (tam) *tam = nodos[id].tam;
+    if (permisos) *permisos = nodos[id].permisos;
+    return nodos[id].datos;
+}
+
+/* Hijos de una carpeta (padre = -1 es la raíz): primero carpetas, luego archivos */
+int fs_listar_hijos(int16_t padre, fs_item_t *out, int max_out) {
+    int n = 0;
+    for (int fase = 0; fase < 2; fase++) {
+        uint8_t tipo_busc = (fase == 0) ? NODO_DIR : NODO_ARCH;
+        for (int i = 0; i < MAX_NODOS && n < max_out; i++) {
+            if (nodos[i].tipo == tipo_busc && nodos[i].padre == padre) {
+                out[n].id = (int16_t)i;
+                out[n].tipo = nodos[i].tipo;
+                out[n].permisos = nodos[i].permisos;
+                out[n].tam = nodos[i].tam;
+                scpy(out[n].nombre, nodos[i].nombre, MAX_NOMBRE);
+                n++;
+            }
+        }
+    }
+    return n;
+}
+
+/* Ruta completa de un nodo ("/web/Prueba.html") */
+void fs_ruta_de_nodo(int16_t id, char *out, int max_len) {
+    if (!out || max_len < 2) return;
+    if (id < 0) { out[0] = '/'; out[1] = '\0'; return; }
+    int pos = 0;
+    ruta_str_rec(id, out, &pos, max_len);
+    out[pos] = '\0';
+}
+
+/* Busca en TODO el disco los archivos que terminan en "ext" (por ejemplo
+ * ".html"), sin importar mayúsculas. Guarda sus ids y devuelve cuántos hay. */
+int fs_archivos_con_extension(const char *ext, int16_t *ids, int max_out) {
+    int le = slen(ext), n = 0;
+    for (int i = 0; i < MAX_NODOS && n < max_out; i++) {
+        if (nodos[i].tipo != NODO_ARCH) continue;
+        int ln = slen(nodos[i].nombre);
+        if (ln < le) continue;
+        int igual = 1;
+        for (int k = 0; k < le; k++) {
+            char a = nodos[i].nombre[ln - le + k], b = ext[k];
+            if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+            if (b >= 'A' && b <= 'Z') b = (char)(b + 32);
+            if (a != b) { igual = 0; break; }
+        }
+        if (igual) ids[n++] = (int16_t)i;
+    }
+    return n;
+}
+
+/* Carpeta que contiene a un nodo (-1 = raíz) */
+int16_t fs_padre_de_nodo(int16_t id) {
+    if (id < 0 || id >= MAX_NODOS || nodos[id].tipo == NODO_LIBRE) return -1;
+    return nodos[id].padre;
+}
+
+/* Carpeta en la que está parado el usuario (-1 = raíz) */
+int16_t fs_dir_actual_id(void) { return dir_actual; }

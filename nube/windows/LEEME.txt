@@ -27,3 +27,25 @@ VirtualBox 7 bloquea por defecto que la máquina virtual llegue a tu PC por
 máquina tuya: apágala y en PowerShell escribe (cambia el nombre):
 
   & "C:\Program Files\Oracle\VirtualBox\VBoxManage.exe" modifyvm "NOMBRE" --nat-localhostreachable1 on
+
+Ver en Windows las páginas web guardadas en ArgosOS (Módulo 11)
+---------------------------------------------------------------
+1. En ArgosOS: Internet -> 7 (Servidor Web). La primera vez pulsa N para
+   crear la página de ejemplo (Prueba.html, estilos.css y script.js).
+   En la consola también sirve:  servidor ejemplo  y luego  servidor
+2. En Windows abre tu navegador y escribe:
+      http://localhost:47880/Prueba.html
+   Para ver todos los archivos:  http://localhost:47880/
+3. Para cambiar la página: tecla E en la pantalla del servidor, guarda con
+   ESC y pulsa F5 en el navegador.
+
+El servidor solo responde mientras su pantalla está abierta en ArgosOS.
+El instalador ya prepara la máquina "ArgosOS". Si usas otra máquina tuya
+(por ejemplo "Proyecto SO"), haz doble clic en  Activar_servidor_web.bat
+o, en PowerShell (cambia el nombre de la máquina, apagada):
+
+  & "C:\Program Files\Oracle\VirtualBox\VBoxManage.exe" modifyvm "NOMBRE" --natpf1 "argos-web,tcp,127.0.0.1,47880,,80"
+
+A mano en VirtualBox: Configuración -> Red -> Adaptador 1 (NAT) -> Avanzado
+-> Reenvío de puertos -> +   Protocolo TCP, IP anfitrión 127.0.0.1,
+Puerto anfitrión 47880, IP invitado (vacía), Puerto invitado 80.

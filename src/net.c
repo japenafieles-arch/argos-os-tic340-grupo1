@@ -9,6 +9,7 @@
 #include "reloj.h"
 #include "audit.h"
 #include "teclado.h"
+#include "servidor_web.h"
 
 extern void kprint(const char *s);
 extern void kputc(char c);
@@ -362,22 +363,36 @@ static int udp_enviar(uint32_t dst_ip, uint16_t src_p, uint16_t dst_p, const uin
     return ip_enviar(dst_ip, IP_UDP, buf, (uint16_t)(sizeof(udp_hdr_t) + dlen));
 }
 
-static int tcp_enviar_seg(uint8_t flags, const uint8_t *data, uint16_t dlen) {
-    uint8_t seg[1460];
-    if (dlen + sizeof(tcp_hdr_t) > sizeof(seg)) return -1;
+/* Módulo 11: envío de un segmento TCP con todos los datos indicados a mano.
+ * Lo usan el cliente HTTP (tcp_enviar_seg) y el servidor web (servidor_web.c),
+ * que maneja varias conexiones y por eso no puede usar las variables tcp_*.
+ * con_mss = 1 agrega la opción MSS (tamaño máximo de segmento) al SYN+ACK. */
+int net_tcp_enviar(uint32_t dst_ip, uint16_t src_p, uint16_t dst_p, uint32_t seq, uint32_t ack,
+                   uint8_t flags, uint16_t ventana, const uint8_t *data, uint16_t dlen, int con_mss) {
+    uint8_t seg[1480];
+    int hlen = (int)sizeof(tcp_hdr_t) + (con_mss ? 4 : 0);
+    if (dlen + hlen > (int)sizeof(seg)) return -1;
     tcp_hdr_t *t = (tcp_hdr_t *)seg;
-    t->src_port = htons(tcp_loc_port);
-    t->dst_port = htons(tcp_rem_port);
-    t->seq      = htonl(tcp_snd_nxt);
-    t->ack      = htonl(tcp_rcv_nxt);
-    t->off_res  = 0x50; /* 20 bytes */
+    t->src_port = htons(src_p);
+    t->dst_port = htons(dst_p);
+    t->seq      = htonl(seq);
+    t->ack      = htonl(ack);
+    t->off_res  = (uint8_t)((hlen / 4) << 4);
     t->flags    = flags;
-    t->window   = htons(16384);
+    t->window   = htons(ventana);
     t->checksum = 0;
     t->urg_ptr  = 0;
-    for (uint16_t i = 0; i < dlen; i++) seg[sizeof(tcp_hdr_t) + i] = data[i];
-    t->checksum = htons(tcp_cksum(mi_ip, tcp_rem_ip, seg, (int)(sizeof(tcp_hdr_t) + dlen)));
-    return ip_enviar(tcp_rem_ip, IP_TCP, seg, (uint16_t)(sizeof(tcp_hdr_t) + dlen));
+    if (con_mss) {                 /* opción 2 (MSS), largo 4, valor 1460 */
+        seg[20] = 2; seg[21] = 4; seg[22] = (uint8_t)(1460 >> 8); seg[23] = (uint8_t)(1460 & 0xFF);
+    }
+    for (uint16_t i = 0; i < dlen; i++) seg[hlen + i] = data[i];
+    t->checksum = htons(tcp_cksum(mi_ip, dst_ip, seg, hlen + dlen));
+    return ip_enviar(dst_ip, IP_TCP, seg, (uint16_t)(hlen + dlen));
+}
+
+static int tcp_enviar_seg(uint8_t flags, const uint8_t *data, uint16_t dlen) {
+    return net_tcp_enviar(tcp_rem_ip, tcp_loc_port, tcp_rem_port, tcp_snd_nxt, tcp_rcv_nxt,
+                          flags, 16384, data, dlen, 0);
 }
 
 /* ---------- Procesamiento de paquetes entrantes ---------- */
@@ -467,8 +482,14 @@ static void manejar_dns_rx(const uint8_t *p, int len) {
 }
 
 static void manejar_tcp_rx(uint32_t src_ip, const uint8_t *p, int len) {
-    if (!tcp_activo || len < (int)sizeof(tcp_hdr_t)) return;
+    if (len < (int)sizeof(tcp_hdr_t)) return;
     const tcp_hdr_t *t = (const tcp_hdr_t *)p;
+    /* Módulo 11: lo que llega al puerto 80 es para el servidor web */
+    if (ntohs(t->dst_port) == SERVIDOR_WEB_PUERTO) {
+        servidor_web_rx(src_ip, p, len);
+        return;
+    }
+    if (!tcp_activo) return;
     if (src_ip != tcp_rem_ip) return;
     if (ntohs(t->src_port) != tcp_rem_port || ntohs(t->dst_port) != tcp_loc_port) return;
 
@@ -603,6 +624,9 @@ static void net_poll(void) {
         }
     }
 }
+
+/* Módulo 11: el servidor web revisa la tarjeta de red desde su propio bucle */
+void net_procesar_paquetes(void) { net_poll(); }
 
 /* ---------- DHCP Client ---------- */
 static void dhcp_enviar_pkt(uint8_t msg_type, uint32_t xid, uint32_t req_ip, uint32_t srv_ip) {

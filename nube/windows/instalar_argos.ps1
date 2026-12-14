@@ -9,6 +9,9 @@
 #    4. La máquina virtual "ArgosOS" en VirtualBox: red NAT con tarjeta
 #       Intel PRO/1000, disco de 64 MB para tus archivos y la ISO puesta
 #    5. Abre la máquina virtual
+#    Además (Módulo 11) reenvía el puerto 47880 de Windows al puerto 80 de
+#    ArgosOS, para abrir en el navegador las páginas .html guardadas en
+#    ArgosOS: http://localhost:47880/Prueba.html
 #
 #  Se puede ejecutar las veces que quieras: si algo ya está hecho, lo salta.
 #  Al ejecutarlo de nuevo con una ISO nueva, la máquina usa la ISO nueva.
@@ -169,6 +172,23 @@ function Permitir-Localhost($vm) {
     try { & $VBox modifyvm $vm --nat-localhostreachable1 on 2>$null | Out-Null } catch {}
 }
 
+# Módulo 11 (servidor web): reenvío de puertos de VirtualBox.
+# La VM está detrás del NAT de VirtualBox (IP 10.0.2.15), así que Windows no
+# la ve directamente. Esta regla hace que lo que llegue a 127.0.0.1:47880 en
+# Windows pase al puerto 80 de ArgosOS, donde escucha su servidor web.
+#   regla = nombre, protocolo, IP de Windows, puerto de Windows, IP de la VM (vacía = la suya), puerto de la VM
+$ReglaWeb = 'argos-web,tcp,127.0.0.1,47880,,80'
+function Activar-ServidorWeb($vm, $encendida) {
+    # Se borra la regla vieja (si existe) y se crea de nuevo; así se puede repetir sin error
+    if ($encendida) {
+        try { & $VBox controlvm $vm natpf1 delete argos-web 2>$null | Out-Null } catch {}
+        try { & $VBox controlvm $vm natpf1 $ReglaWeb 2>$null | Out-Null } catch {}
+    } else {
+        try { & $VBox modifyvm $vm --natpf1 delete argos-web 2>$null | Out-Null } catch {}
+        try { & $VBox modifyvm $vm --natpf1 $ReglaWeb 2>$null | Out-Null } catch {}
+    }
+}
+
 # ¿Existe ya una VM con ese nombre creada por este instalador?
 $vms = & $VBox list vms
 $existe = [bool]($vms | Where-Object { $_ -like "`"$NombreVM`" *" })
@@ -185,10 +205,12 @@ if ($existe) {
     $estado = (& $VBox showvminfo $NombreVM --machinereadable | Select-String '^VMState=') -replace '.*="?([^"]*)"?', '$1'
     if ($estado -eq 'running') {
         Aviso "La máquina '$NombreVM' ya está abierta. Ciérrala y vuelve a ejecutar el instalador para cambiar la ISO."
+        Activar-ServidorWeb $NombreVM $true
     } else {
         Copy-Item $IsoOrigen $Iso -Force
         & $VBox storageattach $NombreVM --storagectl 'IDE' --port 1 --device 0 --type dvddrive --medium $Iso | Out-Null
         Permitir-Localhost $NombreVM
+        Activar-ServidorWeb $NombreVM $false
         Bien "Máquina '$NombreVM' actualizada con la ISO nueva"
     }
 } else {
@@ -205,8 +227,15 @@ if ($existe) {
     # La ISO en el canal secundario
     & $VBox storageattach $NombreVM --storagectl 'IDE' --port 1 --device 0 --type dvddrive --medium $Iso
     Permitir-Localhost $NombreVM
+    Activar-ServidorWeb $NombreVM $false
     Bien "Máquina '$NombreVM' creada (red NAT + Intel PRO/1000, disco de 64 MB)"
 }
+
+Bien "Servidor web: http://localhost:47880 de Windows -> puerto 80 de ArgosOS"
+# Si otro programa ya usa el 47880, VirtualBox no puede tomarlo: avisar
+$ocupado = Get-NetTCPConnection -LocalPort 47880 -State Listen -ErrorAction SilentlyContinue |
+    Where-Object { (Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue).ProcessName -notmatch 'VirtualBox|VBox' }
+if ($ocupado) { Aviso "Ojo: otro programa ya usa el puerto 47880; el servidor web de ArgosOS no se verá en Windows hasta cerrarlo." }
 
 # --------------------------------------------------------------------------
 # 5) Abrir ArgosOS
@@ -214,5 +243,6 @@ if ($existe) {
 Paso "5/5 Abriendo ArgosOS..."
 & $VBox startvm $NombreVM | Out-Null
 Bien "¡Listo! En ArgosOS entra a Internet -> 6 (Verificar conexión) para comprobar la conexión."
+Bien "Servidor web: en ArgosOS entra a Internet -> 7 y abre en Windows http://localhost:47880/Prueba.html"
 Write-Host ""
 Write-Host "La próxima vez solo abre la máquina '$NombreVM' en VirtualBox." -ForegroundColor White

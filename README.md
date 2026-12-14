@@ -28,6 +28,8 @@ ArgosOS/
 │   ├── net.c         Pila de red (ARP, IP, TCP, DNS, HTTP)
 │   ├── scholar.c     Búsqueda académica vía pasarela
 │   ├── youtube.c     Reproductor de YouTube en VGA vía pasarela
+│   ├── navegador.c   Navegador web de texto y lector de PDF (Módulo 10)
+│   ├── servidor_web.c Servidor web: páginas de TIC340FS a Windows (Módulo 11)
 │   ├── monitor.c     Monitor del sistema
 │   ├── apps.c        Aplicaciones
 │   └── juegos.c      Juegos
@@ -127,6 +129,19 @@ pasarela, y dice qué hacer. La pasarela elegida se guarda en `pasarela.cfg`
     título) en arXiv, OpenAlex y Semantic Scholar y abre la copia libre.
   - Otras páginas: muestra la copia guardada en Internet Archive.
   - Si nada sirve, muestra un mensaje que explica qué pasó y qué hacer.
+
+## Servidor web: ver en Windows las páginas guardadas en ArgosOS (Módulo 11)
+
+- ArgosOS escucha en su puerto 80 y entrega los archivos de TIC340FS
+  (`.html`, `.css`, `.js`, `.svg`, `.txt`). VirtualBox reenvía el puerto
+  47880 de Windows al 80 de ArgosOS (el instalador crea la regla `argos-web`;
+  `Activar_servidor_web.bat` la pone en tus otras máquinas).
+- Internet → *7. Servidor Web* o el comando `servidor`
+  (`servidor ejemplo` crea `Prueba.html`, `estilos.css` y `script.js`).
+- En Windows: `http://localhost:47880/Prueba.html` (lista de archivos:
+  `http://localhost:47880/`). Tecla E: editar, luego F5 en el navegador.
+- Cada archivo puede tener hasta 4 KB; la página se reparte en varios archivos.
+- Explicación completa con el código: [SERVIDOR_WEB.md](SERVIDOR_WEB.md).
 
 ## Mejoras basadas en las clases (diciembre 2026)
 

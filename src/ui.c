@@ -20,6 +20,7 @@
 #include "juegos.h"
 #include "youtube.h"
 #include "navegador.h"
+#include "servidor_web.h"
 
 #define COLS 80
 #define MAX_HITS_UI 32
@@ -1310,8 +1311,10 @@ static void ui_diagnostico_red(void) {
 static void ui_menu_internet(void) {
     int sel = 0;
     char aviso[76] = "";
-    /* N_OPS opciones; el navegador web (Modulo 10) es la número 2 */
-    #define N_OPS 7
+    /* N_OPS opciones; el navegador web (Modulo 10) es la número 2 y el
+     * servidor web (Modulo 11) la número 7. Con 8 opciones la lista empieza
+     * una fila más arriba para que quepa en el recuadro. */
+    #define N_OPS 8
     static const char * const ops[N_OPS] = {
         "1. Buscar en Google Académico (Artículos, APA y PDF)",
         "2. Navegador Web en Texto (Buscar cualquier cosa)",
@@ -1319,7 +1322,8 @@ static void ui_menu_internet(void) {
         "4. Diccionario Escolar (Español / Inglés)",
         "5. Traductor Rápido (Español / Inglés)",
         "6. Verificar conexión a Internet",
-        "7. Volver al Menú Principal"
+        "7. Servidor Web (ver tus páginas en Windows)",
+        "8. Volver al Menú Principal"
     };
     static const char * const descs[N_OPS] = {
         "Investiga trabajos científicos, lee sus PDF y guarda citas APA",
@@ -1328,6 +1332,7 @@ static void ui_menu_internet(void) {
         "Consulta definiciones claras de palabras en español o inglés",
         "Traduce palabras y frases entre español e inglés al instante",
         "Comprueba la conexión de red y el acceso a los servicios",
+        "Abre tus .html en Windows: http://localhost:47880/Prueba.html",
         "Regresa a la pantalla principal de ARGOS OS"
     };
 
@@ -1340,7 +1345,7 @@ static void ui_menu_internet(void) {
         kvga_texto_en(x0 + 18, y0 + 1, kcol_caja_tit(), "SERVICIOS DE INTERNET DE ARGOS");
 
         for (int i = 0; i < N_OPS; i++) {
-            int y = y0 + 3 + i * 2;
+            int y = y0 + 2 + i * 2;
             uint8_t col = (i == sel) ? kcol_sel() : kcol_caja();
             char bg[63];
             for (int c = 0; c < 62; c++) bg[c] = ' ';
@@ -1353,16 +1358,16 @@ static void ui_menu_internet(void) {
         kvga_texto_en(6, 20, kcol_acento(), "Info: ");
         kvga_texto_en(12, 20, kcol_fondo(), descs[sel]);
 
-        kvga_texto_en(6, 22, kcol_tenue(), "Servidor activo: ");
+        kvga_texto_en(6, 22, kcol_tenue(), "Pasarela activa: ");
         kvga_texto_en(23, 22, kcol_borde(), scholar_gateway_str());
 
         if (aviso[0]) {
             barra_inferior(aviso, 1);
             aviso[0] = '\0';
         } else {
-            barra_inferior("Flechas Arr/Abj o teclas 1-7: Elegir | Enter: Abrir | ESC: Volver", 0);
+            barra_inferior("Flechas Arr/Abj o teclas 1-8: Elegir | Enter: Abrir | ESC: Volver", 0);
         }
-        kset_cursor(x0 + 4, y0 + 3 + sel * 2);
+        kset_cursor(x0 + 4, y0 + 2 + sel * 2);
 
         int k = teclado_getkey();
         if (k == KEY_ESC) break;
@@ -1378,6 +1383,8 @@ static void ui_menu_internet(void) {
             else if (sel == 4) ui_traductor_escolar();
             else if (sel == 5) {
                 ui_diagnostico_red();   /* diagnóstico paso a paso */
+            } else if (sel == 6) {
+                servidor_web_abrir_desde_menu();   /* Modulo 11 */
             } else {
                 break;
             }
