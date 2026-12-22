@@ -1,0 +1,64 @@
+ARGOS OS - Cómo usarlo en cualquier computadora con Windows
+============================================================
+
+1. Copia esta carpeta completa a la computadora (USB, Drive, etc.).
+2. Doble clic en  Instalar_ArgosOS.bat
+3. Espera a que termine: instala lo necesario y abre ArgosOS solo.
+
+Desde ese momento:
+- La pasarela de Internet (para Google Académico y YouTube) se enciende sola,
+  sin ventanas, cada vez que inicias Windows.
+- Para volver a usar ArgosOS, abre VirtualBox y arranca la máquina "ArgosOS".
+- Si te pasan una ISO nueva, reemplaza argos_os.iso en esta carpeta y vuelve
+  a dar doble clic en Instalar_ArgosOS.bat (tus archivos se conservan).
+
+Requisitos: Windows 10 u 11 e Internet. Si no tienes VirtualBox, el
+instalador intenta instalarlo (Windows pedirá permiso de administrador).
+
+Para quitar el arranque automático de la pasarela: Win+R, escribe
+shell:startup y borra "ArgosOS Pasarela.vbs".
+Alternativa manual: si no quieres instalar nada, doble clic en
+iniciar_pasarela.bat y deja esa ventana abierta mientras usas ArgosOS.
+
+Si la pasarela está abierta pero ArgosOS dice que no responde
+-------------------------------------------------------------
+VirtualBox 7 bloquea por defecto que la máquina virtual llegue a tu PC por
+10.0.2.2. El instalador ya lo activa en la máquina "ArgosOS". Para otra
+máquina tuya: apágala y en PowerShell escribe (cambia el nombre):
+
+  & "C:\Program Files\Oracle\VirtualBox\VBoxManage.exe" modifyvm "NOMBRE" --nat-localhostreachable1 on
+
+Ver en Windows las páginas web guardadas en ArgosOS (Módulo 11)
+---------------------------------------------------------------
+1. En ArgosOS: Internet -> 7 (Servidor Web). La primera vez pulsa N para
+   crear la página de ejemplo (Prueba.html, estilos.css y script.js).
+   En la consola también sirve:  servidor ejemplo  y luego  servidor
+2. En Windows abre tu navegador y escribe:
+      http://localhost:47880/Prueba.html
+   Para ver todos los archivos:  http://localhost:47880/
+3. Para cambiar la página: tecla E en la pantalla del servidor, guarda con
+   ESC y pulsa F5 en el navegador.
+
+4. Para seguir usando ArgosOS con la página publicada, pulsa F en la
+   pantalla del servidor (o escribe  servidor fondo  en la consola).
+   El servidor queda en segundo plano; ESC en su pantalla o
+   servidor detener  lo apagan.
+5. Las tablas de la Base de Datos (Aplicaciones -> 5) también se ven en
+   el navegador, por ejemplo:  http://localhost:47880/bd/notas.tabla
+
+Pasar archivos de Windows a ArgosOS (Mejora 16)
+-----------------------------------------------
+Con el servidor web encendido, abre en Windows:
+      http://localhost:47880/subir
+y pulsa "Subir archivo" (o arrastra los archivos a la página). Solo
+archivos de texto (.txt, .html, .css, .js, .csv...) de hasta 32 KB.
+
+El instalador ya prepara la máquina "ArgosOS". Si usas otra máquina tuya
+(por ejemplo "Proyecto SO"), haz doble clic en  Activar_servidor_web.bat
+o, en PowerShell (cambia el nombre de la máquina, apagada):
+
+  & "C:\Program Files\Oracle\VirtualBox\VBoxManage.exe" modifyvm "NOMBRE" --natpf1 "argos-web,tcp,127.0.0.1,47880,,80"
+
+A mano en VirtualBox: Configuración -> Red -> Adaptador 1 (NAT) -> Avanzado
+-> Reenvío de puertos -> +   Protocolo TCP, IP anfitrión 127.0.0.1,
+Puerto anfitrión 47880, IP invitado (vacía), Puerto invitado 80.

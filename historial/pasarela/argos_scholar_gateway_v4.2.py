@@ -1,0 +1,1542 @@
+#!/usr/bin/env python3
+"""
+ARGOS OS - Pasarela Internet v4.2 (Paginación Completa + YouTube HD 16:9 DAC)
+---------------------------------------------------------------------------
+Servicio multiusuario HTTP -> HTTPS para ARGOS OS (Tecnológico Universitario Argos).
+- /health                   : Estado de la pasarela
+- /search?q=<tema>&n=6      : Búsqueda en Google Académico (OpenAlex/Crossref fallback)
+- /yt/search?q=<tema>&n=6   : Búsqueda real en YouTube (ytInitialData + Piped)
+- /yt/batch?v=<id>&start=0&count=6 :
+    * Video completo por ventanas de 6 s (30 frames @ 5 FPS) con precarga en 2do plano
+    * Relación de aspecto 16:9 exacta en 64x36 píxeles (medios bloques VGA ▀ en 64x18)
+    * Paleta VGA DAC personalizada de 16 colores por escena + dithering ordenado Bayer 2x2
+    * Respaldo automático: Storyboard completo de YouTube -> Capturas HD -> Demos 6 FPS
+"""
+
+import html
+import io
+import json
+import math
+import os
+import re
+import shutil
+import ssl
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections import OrderedDict
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+try:
+    from PIL import Image, ImageEnhance
+    HAS_PIL = True
+except Exception:
+    HAS_PIL = False
+
+HAS_FFMPEG = shutil.which("ffmpeg") is not None
+HAS_YTDLP = shutil.which("yt-dlp") is not None
+
+HOST = "0.0.0.0"
+PORT = int(os.environ.get("PORT", "8080"))
+MAX_RESULTS = 6
+TIMEOUT_SCHOLAR = 5
+TIMEOUT_API = 7
+CACHE_TTL_SEG = 600
+CACHE_MAX_ITEMS = 200
+
+# Geometria exacta 16:9 en consola VGA 80x25 con medios bloques (64 cols x 18 filas = 64x36 pixeles)
+YT_W = 64
+YT_H = 18
+YT_PH = YT_H * 2  # 36 pixeles verticales
+WIN_SEC = 6
+WIN_FPS = 5
+WIN_FRAMES = WIN_SEC * WIN_FPS  # 30 frames por ventana
+MAX_VIDEO_SEC = 600             # Hasta 10 minutos por video (3000 frames)
+
+_cache = {}
+_cache_lock = threading.Lock()
+_yt_search_cache = {}
+_yt_meta_cache = OrderedDict()   # video_id -> (ts, meta_dict)
+_yt_win_cache = OrderedDict()    # (video_id, win_idx) -> (ts, pal_hex, frames_list)
+_yt_win_events = {}      # (video_id, win_idx) -> threading.Event
+_yt_lock = threading.Lock()
+_ffmpeg_sem = threading.Semaphore(1)  # Maximo 1 ffmpeg a la vez (evita OOM/bloqueo en Fly.io)
+
+
+def crear_ssl_ctx():
+    try:
+        return ssl.create_default_context()
+    except Exception:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        return ctx
+
+
+SSL_CTX = crear_ssl_ctx()
+
+BROWSER_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/125.0.0.0 Safari/537.36"
+    ),
+    "Accept-Language": "es-EC,es;q=0.9,en;q=0.8",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+}
+
+
+def limpiar_texto(txt, max_len=260):
+    if not txt:
+        return ""
+    txt = html.unescape(str(txt))
+    txt = re.sub(r"<[^>]+>", " ", txt)
+    reemplazos = {
+        "\u2013": "-", "\u2014": "-", "\u2212": "-",
+        "\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"',
+        "\u2026": "...", "\u00a0": " ", "\u200b": "", "\ufeff": "",
+        "\r": " ", "\n": " ", "\t": " ",
+    }
+    for k, v in reemplazos.items():
+        txt = txt.replace(k, v)
+    permitidos = set("áéíóúñüÁÉÍÓÚÑÜ¿¡º°")
+    out = []
+    for ch in txt:
+        code = ord(ch)
+        if 32 <= code < 127 or ch in permitidos:
+            out.append(ch)
+        elif ch in "àâäãå": out.append("a")
+        elif ch in "èêë": out.append("e")
+        elif ch in "ìîï": out.append("i")
+        elif ch in "òôöõ": out.append("o")
+        elif ch in "ùû": out.append("u")
+        elif ch in "ÀÂÄÃÅ": out.append("A")
+        elif ch in "ÈÊË": out.append("E")
+        elif ch in "ÌÎÏ": out.append("I")
+        elif ch in "ÒÔÖÕ": out.append("O")
+        elif ch in "ÙÛ": out.append("U")
+        elif ch in "çÇ": out.append("c" if ch == "ç" else "C")
+        else:
+            out.append(" ")
+    txt = re.sub(r"\s+", " ", "".join(out)).strip()
+    if len(txt) > max_len:
+        txt = txt[: max_len - 3].rstrip() + "..."
+    return txt
+
+
+# ==============================================================================
+#  MODULO 6: GOOGLE ACADEMICO (OpenAlex + Crossref fallback)
+# ==============================================================================
+
+def construir_apa(titulo, autores, anio, url):
+    a = autores if autores else "Autor desconocido"
+    y = anio if anio else "s.f."
+    t = titulo if titulo else "Sin título"
+    u = url if url else ""
+    apa = f"{a} ({y}). {t}."
+    if u:
+        apa += f" {u}"
+    return limpiar_texto(apa, 260)
+
+
+def buscar_google_scholar(query, limit, page=1):
+    q = urllib.parse.quote_plus(query)
+    start = max(0, (page - 1) * limit)
+    url = f"https://scholar.google.com/scholar?hl=es&as_sdt=0%2C5&q={q}&start={start}"
+    req = urllib.request.Request(url, headers=BROWSER_HEADERS)
+    with urllib.request.urlopen(req, timeout=TIMEOUT_SCHOLAR, context=SSL_CTX) as resp:
+        raw = resp.read().decode("utf-8", errors="replace")
+
+    low = raw.lower()
+    if "gs_captcha" in low or "unusual traffic" in low or "no soy un robot" in low:
+        raise RuntimeError("Google Scholar solicitó CAPTCHA")
+
+    bloques = raw.split('class="gs_ri"')
+    resultados = []
+    for blk in bloques[1:]:
+        if len(resultados) >= limit:
+            break
+        blk = blk[:6000]
+        m_title = re.search(r'<h3[^>]*class="gs_rt"[^>]*>(.*?)</h3>', blk, re.S)
+        if not m_title:
+            continue
+        h3 = m_title.group(1)
+        m_href = re.search(r'href="([^"]+)"', h3)
+        link = html.unescape(m_href.group(1)) if m_href else ""
+        h3_clean = re.sub(r'<span[^>]*class="gs_ct[^"]*"[^>]*>.*?</span>', "", h3, flags=re.S)
+        titulo = limpiar_texto(h3_clean, 140)
+        if not titulo:
+            continue
+
+        m_meta = re.search(r'<div[^>]*class="gs_a"[^>]*>(.*?)</div>', blk, re.S)
+        meta = limpiar_texto(m_meta.group(1), 160) if m_meta else ""
+        m_year = re.search(r"\b(19\d{2}|20\d{2})\b", meta)
+        anio = m_year.group(1) if m_year else "s.f."
+        autores = meta.split(" - ")[0].strip() if " - " in meta else meta
+        autores = limpiar_texto(autores, 100)
+
+        m_snip = re.search(r'<div[^>]*class="gs_rs"[^>]*>(.*?)</div>', blk, re.S)
+        snippet = limpiar_texto(m_snip.group(1), 220) if m_snip else "Sin resumen disponible."
+
+        m_cit = re.search(r'(?:Citado por|Cited by)\s+(\d+)', blk, re.I)
+        citas = m_cit.group(1) if m_cit else "0"
+
+        if not link:
+            link = f"https://scholar.google.com/scholar?q={urllib.parse.quote_plus(titulo)}"
+
+        resultados.append({
+            "title": titulo,
+            "authors": autores or "Autor no especificado",
+            "year": anio,
+            "cites": citas,
+            "url": limpiar_texto(link, 140),
+            "snippet": snippet,
+            "apa": construir_apa(titulo, autores, anio, link),
+        })
+
+    if not resultados:
+        raise RuntimeError("Sin resultados parseables en Google Scholar")
+    has_more = (len(bloques) - 1 > limit) or ("siguiente" in low) or ("gs_ico_nav_next" in low)
+    return "Google Scholar", resultados, has_more, 0
+
+
+def reconstruir_abstract_openalex(inv_idx):
+    if not isinstance(inv_idx, dict) or not inv_idx:
+        return ""
+    palabras = {}
+    for palabra, posiciones in inv_idx.items():
+        for pos in posiciones:
+            if pos < 45:
+                palabras[pos] = palabra
+    if not palabras:
+        return ""
+    return " ".join(palabras[k] for k in sorted(palabras.keys()))
+
+
+def buscar_openalex(query, limit, page=1):
+    q = urllib.parse.quote_plus(query)
+    url = f"https://api.openalex.org/works?search={q}&per-page={limit}&page={page}&sort=relevance_score:desc"
+    headers = {"User-Agent": "ARGOS-OS-Scholar/8.9 (mailto:argos@tecnologicoargos.edu.ec)"}
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=TIMEOUT_API, context=SSL_CTX) as resp:
+        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+
+    total_est = int((data.get("meta") or {}).get("count") or 0)
+    resultados = []
+    for w in data.get("results", [])[:limit]:
+        titulo = limpiar_texto(w.get("display_name") or w.get("title") or "", 140)
+        if not titulo:
+            continue
+        anio = str(w.get("publication_year") or "s.f.")
+        citas = str(w.get("cited_by_count") or 0)
+
+        auths = []
+        for a in w.get("authorships", [])[:4]:
+            name = (a.get("author") or {}).get("display_name")
+            if name:
+                auths.append(name)
+        if len(w.get("authorships", [])) > 4:
+            auths.append("et al.")
+        autores = limpiar_texto(", ".join(auths), 100) or "Autor no especificado"
+
+        link = w.get("doi") or ""
+        if not link:
+            loc = w.get("primary_location") or {}
+            link = loc.get("landing_page_url") or ""
+        if not link:
+            link = f"https://scholar.google.com/scholar?q={urllib.parse.quote_plus(titulo)}"
+
+        abs_txt = reconstruir_abstract_openalex(w.get("abstract_inverted_index"))
+        venue = ((w.get("primary_location") or {}).get("source") or {}).get("display_name") or ""
+        if abs_txt:
+            snippet = limpiar_texto(abs_txt, 220)
+        elif venue:
+            snippet = limpiar_texto(f"Publicado en: {venue}.", 220)
+        else:
+            snippet = "Artículo indexado en índice académico abierto."
+
+        resultados.append({
+            "title": titulo,
+            "authors": autores,
+            "year": anio,
+            "cites": citas,
+            "url": limpiar_texto(link, 140),
+            "snippet": snippet,
+            "apa": construir_apa(titulo, autores, anio, link),
+        })
+
+    has_more = (page * limit < total_est) if total_est > 0 else (len(resultados) >= limit)
+    return "Google Scholar / OpenAlex", resultados, has_more, total_est
+
+
+def buscar_crossref(query, limit, page=1):
+    q = urllib.parse.quote_plus(query)
+    offset = max(0, (page - 1) * limit)
+    url = f"https://api.crossref.org/works?query={q}&rows={limit}&offset={offset}"
+    headers = {"User-Agent": "ARGOS-OS-Scholar/8.9 (mailto:argos@tecnologicoargos.edu.ec)"}
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=TIMEOUT_API, context=SSL_CTX) as resp:
+        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+
+    msg = data.get("message") or {}
+    total_est = int(msg.get("total-results") or 0)
+    resultados = []
+    items = msg.get("items", [])
+    for it in items[:limit]:
+        tit_list = it.get("title") or []
+        titulo = limpiar_texto(tit_list[0] if tit_list else "", 140)
+        if not titulo:
+            continue
+        anio = "s.f."
+        for campo in ("published-print", "published-online", "created"):
+            dp = (it.get(campo) or {}).get("date-parts")
+            if dp and dp[0] and dp[0][0]:
+                anio = str(dp[0][0])
+                break
+        citas = str(it.get("is-referenced-by-count") or 0)
+        auths = []
+        for a in it.get("author", [])[:4]:
+            fam = a.get("family") or ""
+            giv = a.get("given") or ""
+            full = f"{giv} {fam}".strip()
+            if full:
+                auths.append(full)
+        autores = limpiar_texto(", ".join(auths), 100) or "Autor no especificado"
+        link = it.get("URL") or f"https://scholar.google.com/scholar?q={urllib.parse.quote_plus(titulo)}"
+        pub = limpiar_texto(it.get("publisher") or "", 100)
+        snippet = limpiar_texto(it.get("abstract") or (f"Editorial: {pub}." if pub else "Registro Crossref."), 220)
+
+        resultados.append({
+            "title": titulo,
+            "authors": autores,
+            "year": anio,
+            "cites": citas,
+            "url": limpiar_texto(link, 140),
+            "snippet": snippet,
+            "apa": construir_apa(titulo, autores, anio, link),
+        })
+
+    has_more = (page * limit < total_est) if total_est > 0 else (len(resultados) >= limit)
+    return "Google Scholar / Crossref", resultados, has_more, total_est
+
+
+def buscar_academico(query, limit=MAX_RESULTS, page=1):
+    page = max(1, min(page, 100))
+    key = (query.lower().strip(), limit, page)
+    ahora = time.time()
+    with _cache_lock:
+        ent = _cache.get(key)
+        if ent and (ahora - ent[0]) < CACHE_TTL_SEG:
+            return ent[1], ent[2], ent[3], ent[4]
+
+    for fn in (buscar_google_scholar, buscar_openalex, buscar_crossref):
+        try:
+            fuente, res, has_more, total_est = fn(query, limit, page)
+            if res:
+                with _cache_lock:
+                    if len(_cache) >= CACHE_MAX_ITEMS:
+                        _cache.clear()
+                    _cache[key] = (ahora, fuente, res, has_more, total_est)
+                return fuente, res, has_more, total_est
+        except Exception:
+            continue
+    return "Sin conexión", [], False, 0
+
+
+def formatear_respuesta(fuente, resultados, page=1, has_more=False, total_est=0):
+    lineas = [
+        f"SOURCE: {limpiar_texto(fuente, 48)}",
+        f"PAGE: {int(page)}",
+        f"MORE: {1 if has_more else 0}",
+        f"TOTAL: {int(total_est)}",
+        f"COUNT: {len(resultados)}",
+    ]
+    for r in resultados:
+        lineas.append("---")
+        lineas.append(f"TITLE: {limpiar_texto(r['title'], 140)}")
+        lineas.append(f"AUTHORS: {limpiar_texto(r['authors'], 100)}")
+        lineas.append(f"YEAR: {limpiar_texto(r['year'], 6)}")
+        lineas.append(f"CITES: {limpiar_texto(r['cites'], 10)}")
+        lineas.append(f"URL: {limpiar_texto(r['url'], 140)}")
+        lineas.append(f"SNIPPET: {limpiar_texto(r['snippet'], 220)}")
+        lineas.append(f"APA: {limpiar_texto(r['apa'], 260)}")
+    lineas.append("END")
+    return "\n".join(lineas) + "\n"
+
+
+# ==============================================================================
+#  MODULO 9: YOUTUBE HD 16:9 (64x36 MEDIOS BLOQUES) + PALETA DAC PERSONALIZADA
+# ==============================================================================
+
+HEX_DIGS = "0123456789ABCDEF"
+
+CLASSIC_VGA_PAL = [
+    (0, 0, 0), (0, 0, 170), (0, 170, 0), (0, 170, 170),
+    (170, 0, 0), (170, 0, 170), (170, 85, 0), (170, 170, 170),
+    (85, 85, 85), (85, 85, 255), (85, 255, 85), (85, 255, 255),
+    (255, 85, 85), (255, 85, 255), (255, 255, 85), (255, 255, 255),
+]
+
+# Matriz Bayer 2x2 para dithering ordenado (suaviza degradados sin parpadeo temporal)
+BAYER2 = (
+    (-12, 4),
+    (12, -4),
+)
+
+
+def pal_a_hex(pal16):
+    return ",".join(f"{r:02X}{g:02X}{b:02X}" for (r, g, b) in pal16[:16])
+
+
+def _letterbox_pil(img, w=YT_W, h=YT_PH):
+    """Escala preservando proporcion exacta 16:9 (sin deformar) sobre fondo negro."""
+    if img.mode != "RGB":
+        img = img.convert("RGB")
+    iw, ih = img.size
+    if iw <= 0 or ih <= 0:
+        return Image.new("RGB", (w, h), (0, 0, 0))
+    scale = min(w / iw, h / ih)
+    nw = max(1, int(round(iw * scale)))
+    nh = max(1, int(round(ih * scale)))
+    resamp = Image.Resampling.BILINEAR if hasattr(Image, "Resampling") else Image.BILINEAR
+    resized = img.resize((nw, nh), resamp)
+    try:
+        resized = ImageEnhance.Color(resized).enhance(1.22)
+        resized = ImageEnhance.Contrast(resized).enhance(1.12)
+    except Exception:
+        pass
+    canvas = Image.new("RGB", (w, h), (0, 0, 0))
+    canvas.paste(resized, ((w - nw) // 2, (h - nh) // 2))
+    return canvas
+
+
+def extraer_paleta_optima(pil_imgs):
+    """Extrae 14 colores optimos del lote + negro (0) y blanco (15) para el HUD."""
+    if not HAS_PIL or not pil_imgs:
+        return list(CLASSIC_VGA_PAL)
+    muestras = pil_imgs[:6]
+    montaje = Image.new("RGB", (YT_W * len(muestras), YT_PH), (0, 0, 0))
+    for idx, im in enumerate(muestras):
+        montaje.paste(im, (idx * YT_W, 0))
+    try:
+        q = montaje.quantize(colors=14, method=Image.Quantize.FASTOCTREE if hasattr(Image, "Quantize") else 2)
+        raw_pal = q.getpalette() or []
+        colores = []
+        for i in range(14):
+            if i * 3 + 2 < len(raw_pal):
+                colores.append((raw_pal[i * 3], raw_pal[i * 3 + 1], raw_pal[i * 3 + 2]))
+        while len(colores) < 14:
+            colores.append(CLASSIC_VGA_PAL[1 + (len(colores) % 14)])
+        # Ordenar colores por luminancia para consistencia visual
+        colores.sort(key=lambda c: c[0] * 299 + c[1] * 587 + c[2] * 114)
+        return [(0, 0, 0)] + colores + [(255, 255, 255)]
+    except Exception:
+        return list(CLASSIC_VGA_PAL)
+
+
+def _construir_lut_paleta(pal16):
+    """Construye LUT rapida 8x8x8 (512 entradas) -> indice 0..15 para una paleta custom."""
+    lut = [0] * 512
+    for r3 in range(8):
+        r = r3 * 36 + 18
+        for g3 in range(8):
+            g = g3 * 36 + 18
+            for b3 in range(8):
+                b = b3 * 36 + 18
+                best_i = 0
+                best_d = 999999999
+                for idx, (pr, pg, pb) in enumerate(pal16):
+                    dr = r - pr
+                    dg = g - pg
+                    db = b - pb
+                    d = dr * dr * 2 + dg * dg * 3 + db * db
+                    if d < best_d:
+                        best_d = d
+                        best_i = idx
+                lut[(r3 << 6) | (g3 << 3) | b3] = best_i
+    return lut
+
+
+def rgb_a_frame_halfblock(rgb_bytes, lut, w=YT_W, h=YT_H):
+    """Convierte 64x36 RGB24 con dithering Bayer 2x2 en 18 filas x 128 hex (top+bot)."""
+    lines = []
+    stride = w * 3
+    hex_d = HEX_DIGS
+    for r in range(h):
+        y_top = r * 2
+        y_bot = y_top + 1
+        off_t = y_top * stride
+        off_b = y_bot * stride
+        b_row_t = BAYER2[y_top & 1]
+        b_row_b = BAYER2[y_bot & 1]
+        row = []
+        for x in range(w):
+            dt = b_row_t[x & 1]
+            db = b_row_b[x & 1]
+            it = off_t + x * 3
+            rt = rgb_bytes[it] + dt
+            gt = rgb_bytes[it + 1] + dt
+            bt = rgb_bytes[it + 2] + dt
+            rt = 0 if rt < 0 else (255 if rt > 255 else rt)
+            gt = 0 if gt < 0 else (255 if gt > 255 else gt)
+            bt = 0 if bt < 0 else (255 if bt > 255 else bt)
+            ct = lut[((rt >> 5) << 6) | ((gt >> 5) << 3) | (bt >> 5)]
+
+            ib = off_b + x * 3
+            rb = rgb_bytes[ib] + db
+            gb = rgb_bytes[ib + 1] + db
+            bb = rgb_bytes[ib + 2] + db
+            rb = 0 if rb < 0 else (255 if rb > 255 else rb)
+            gb = 0 if gb < 0 else (255 if gb > 255 else gb)
+            bb = 0 if bb < 0 else (255 if bb > 255 else bb)
+            cb = lut[((rb >> 5) << 6) | ((gb >> 5) << 3) | (bb >> 5)]
+
+            row.append(hex_d[ct] + hex_d[cb])
+        lines.append("".join(row))
+    return "\n".join(lines)
+
+
+def convertir_lote_pil(pil_imgs):
+    pal16 = extraer_paleta_optima(pil_imgs)
+    lut = _construir_lut_paleta(pal16)
+    frames = [rgb_a_frame_halfblock(im.tobytes(), lut, YT_W, YT_H) for im in pil_imgs]
+    return pal_a_hex(pal16), frames
+
+
+# ==================== DEMOS HD 16:9 (64x36 + PALETAS DAC PROPIAS) ====================
+
+def _pixgrid_a_frame(grid):
+    """grid es YT_PH (36) filas de YT_W (64) indices 0..15 -> 18 filas de 128 hex."""
+    lines = []
+    hd = HEX_DIGS
+    for r in range(YT_H):
+        top = grid[r * 2]
+        bot = grid[r * 2 + 1]
+        lines.append("".join(hd[top[x]] + hd[bot[x]] for x in range(YT_W)))
+    return "\n".join(lines)
+
+
+def generar_demo_hd(demo_id):
+    total = 48
+    w, ph = YT_W, YT_PH
+    frames = []
+
+    if demo_id == "DEMO_TIERRA":
+        pal = [
+            (0, 0, 0),       # 0 Espacio negro
+            (10, 22, 64),    # 1 Oceano noche
+            (18, 48, 118),   # 2 Oceano profundo
+            (28, 86, 178),   # 3 Oceano medio
+            (48, 138, 224),  # 4 Oceano brillante
+            (92, 190, 250),  # 5 Atmosfera cian
+            (20, 68, 32),    # 6 Bosque sombra
+            (38, 116, 48),   # 7 Bosque medio
+            (72, 168, 66),   # 8 Tierra verde
+            (132, 198, 86),  # 9 Sabana clara
+            (184, 166, 98),  # A Desierto
+            (160, 172, 190), # B Nube sombra
+            (210, 222, 236), # C Nube media
+            (255, 226, 120), # D Estrella dorada
+            (130, 160, 220), # E Estrella azul
+            (255, 255, 255), # F Nieve polar / HUD
+        ]
+        cx, cy = w / 2.0, ph / 2.0
+        rad = 15.2
+        for f in range(total):
+            ang = f * (2.0 * math.pi / total)
+            grid = [[0] * w for _ in range(ph)]
+            for y in range(ph):
+                dy = (y - cy) / rad
+                for x in range(w):
+                    dx = (x - cx) / rad
+                    r2 = dx * dx + dy * dy
+                    if r2 <= 1.0:
+                        dz = math.sqrt(max(0.0, 1.0 - r2))
+                        lon = math.atan2(dx, dz) + ang
+                        lat = math.asin(max(-1.0, min(1.0, dy)))
+                        light = max(0.08, min(1.0, dx * -0.45 + dy * -0.28 + dz * 0.85))
+                        if r2 > 0.86 and light > 0.35:
+                            grid[y][x] = 5  # halo atmosferico
+                            continue
+                        if abs(lat) > 1.18:
+                            grid[y][x] = 15 if light > 0.55 else (12 if light > 0.3 else 11)
+                            continue
+                        land = (
+                            math.sin(lon * 2.0) * math.cos(lat * 2.1)
+                            + 0.45 * math.cos(lon * 3.0 - lat * 1.6)
+                            + 0.25 * math.sin(lon * 5.0 + lat * 2.8)
+                        )
+                        cloud = math.sin(lon * 3.2 - ang * 0.5 + lat * 3.0) * math.cos(lat * 4.0)
+                        if cloud > 0.68 and light > 0.35:
+                            grid[y][x] = 15 if light > 0.72 else 12
+                        elif land > 0.22:
+                            if land > 0.65 and abs(lat) < 0.55:
+                                grid[y][x] = 10 if light > 0.4 else 6
+                            else:
+                                grid[y][x] = 9 if light > 0.78 else (8 if light > 0.55 else (7 if light > 0.32 else 6))
+                        else:
+                            grid[y][x] = 4 if light > 0.72 else (3 if light > 0.48 else (2 if light > 0.25 else 1))
+                    else:
+                        hval = (x * 73 + y * 151) % 131
+                        if hval == 0:
+                            grid[y][x] = 13 if ((f + x) % 6) < 3 else 15
+                        elif hval == 53:
+                            grid[y][x] = 14 if ((f + y) % 8) < 4 else 1
+            frames.append(_pixgrid_a_frame(grid))
+        return "DEMO HD 16:9 (6 FPS)", 6, 8, "Planeta Tierra 3D (64x36 píxeles reales + Paleta DAC VGA)", pal_a_hex(pal), frames
+
+    if demo_id == "DEMO_MATRIX":
+        pal = [
+            (0, 0, 0),
+            (0, 22, 6), (0, 44, 12), (0, 68, 18), (0, 96, 26),
+            (0, 128, 34), (0, 160, 42), (0, 192, 52), (16, 220, 68),
+            (48, 240, 96), (96, 250, 136), (144, 255, 176),
+            (188, 255, 210), (218, 255, 232), (238, 255, 245), (255, 255, 255),
+        ]
+        drops = [(x * 11 + 5) % ph for x in range(w)]
+        speeds = [1 + (x % 3) for x in range(w)]
+        for f in range(total):
+            grid = [[0] * w for _ in range(ph)]
+            for x in range(w):
+                head = (drops[x] + f * speeds[x]) % (ph + 14)
+                for y in range(ph):
+                    d = head - y
+                    if 0 <= d < 14:
+                        idx = max(1, 15 - d)
+                        if (x + y + f) % 5 == 0 and d > 1:
+                            idx = max(1, idx - 2)
+                        grid[y][x] = idx
+            frames.append(_pixgrid_a_frame(grid))
+        return "DEMO HD 16:9 (6 FPS)", 6, 8, "Lluvia Matrix en 16 tonos reales de fósforo verde (DAC VGA)", pal_a_hex(pal), frames
+
+    if demo_id == "DEMO_ARGOS":
+        pal = [
+            (0, 0, 0),
+            (18, 12, 48), (36, 18, 86), (62, 24, 128), (94, 34, 168),
+            (132, 48, 206), (168, 72, 232), (18, 64, 118), (24, 112, 168),
+            (36, 164, 214), (72, 214, 246), (148, 238, 255),
+            (218, 164, 34), (250, 206, 62), (255, 236, 132), (255, 255, 255),
+        ]
+        art = [
+            "  ###   ####   ####   ###   ####     ###   #### ",
+            " #   #  #   # #      #   # #        #   # #     ",
+            " #####  ####  #  ##  #   #  ###     #   #  ###  ",
+            " #   #  #  #  #   #  #   #     #    #   #     # ",
+            " #   #  #   #  ####   ###  ####      ###  ####  ",
+        ]
+        for f in range(total):
+            t = f * 0.26
+            grid = [[0] * w for _ in range(ph)]
+            for y in range(ph):
+                for x in range(w):
+                    v = math.sin(x * 0.14 + t) + math.cos(y * 0.22 - t * 0.8) + math.sin((x + y) * 0.09 + t * 0.5)
+                    norm = (v + 3.0) / 6.0
+                    if y < ph // 2:
+                        grid[y][x] = 1 + min(5, max(0, int(norm * 6)))
+                    else:
+                        grid[y][x] = 7 + min(4, max(0, int(norm * 5)))
+            # Logo central con escala vertical x2 (10 pixeles de alto)
+            y0 = 13
+            x0 = (w - len(art[0])) // 2
+            for ry, ln in enumerate(art):
+                for rx, ch in enumerate(ln):
+                    if ch != " ":
+                        c_logo = 14 if (ry < 2) else (13 if ry < 4 else 12)
+                        if (f // 3 + rx // 6) % 4 == 0:
+                            c_logo = 15
+                        grid[y0 + ry * 2][x0 + rx] = c_logo
+                        grid[y0 + ry * 2 + 1][x0 + rx] = c_logo
+            # Barras decorativas doradas arriba y abajo
+            for x in range(6, w - 6):
+                sh = 13 if ((x + f) % 8 < 4) else 12
+                grid[9][x] = sh
+                grid[26][x] = sh
+            frames.append(_pixgrid_a_frame(grid))
+        return "DEMO HD 16:9 (6 FPS)", 6, 8, "Intro Oficial ARGOS OS (64x36 px + Paleta Morado/Cian/Oro DAC)", pal_a_hex(pal), frames
+
+    # DEMO_ONDAS (espectro arcoiris suave en 16 colores DAC)
+    pal = [
+        (0, 0, 0),
+        (24, 18, 92), (34, 48, 168), (28, 108, 224), (24, 178, 232),
+        (32, 224, 168), (82, 236, 94), (176, 240, 56), (246, 222, 48),
+        (255, 162, 44), (246, 92, 54), (226, 46, 104), (186, 44, 174),
+        (132, 54, 214), (210, 148, 255), (255, 255, 255),
+    ]
+    for f in range(total):
+        t = f * 0.24
+        grid = [[0] * w for _ in range(ph)]
+        for y in range(ph):
+            for x in range(w):
+                v = (
+                    math.sin(x * 0.14 + t)
+                    + math.sin(y * 0.22 - t * 1.1)
+                    + math.sin((x * 0.11 + y * 0.16) + t * 0.7)
+                    + math.sin(math.hypot(x - 32.0, y - 18.0) * 0.26 - t * 1.4)
+                )
+                norm = (v + 4.0) / 8.0
+                grid[y][x] = 1 + (int(norm * 14.0) % 14)
+        frames.append(_pixgrid_a_frame(grid))
+    return "DEMO HD 16:9 (6 FPS)", 6, 8, "Plasma HD 64x36 con degradado continuo en DAC VGA", pal_a_hex(pal), frames
+
+
+DEMO_CATALOGO = [
+    {"id": "DEMO_ARGOS",  "title": "[DEMO HD] Intro ARGOS OS (16:9 + Paleta DAC)",  "channel": "ARGOS OS", "duration": "0:08", "views": "64x36 @ 6 FPS"},
+    {"id": "DEMO_TIERRA", "title": "[DEMO HD] Planeta Tierra 3D Rotando (64x36)",   "channel": "ARGOS OS", "duration": "0:08", "views": "64x36 @ 6 FPS"},
+    {"id": "DEMO_MATRIX", "title": "[DEMO HD] Matrix 16 Tonos Fósforo Verde (DAC)", "channel": "ARGOS OS", "duration": "0:08", "views": "64x36 @ 6 FPS"},
+    {"id": "DEMO_ONDAS",  "title": "[DEMO HD] Plasma Arcoíris Continuo (64x36)",    "channel": "ARGOS OS", "duration": "0:08", "views": "64x36 @ 6 FPS"},
+]
+
+
+# ==================== BUSQUEDA YOUTUBE PAGINADA (/yt/search) ====================
+
+def _yt_extraer_texto(obj):
+    if isinstance(obj, dict):
+        if "simpleText" in obj:
+            return str(obj["simpleText"])
+        if "runs" in obj and isinstance(obj["runs"], list):
+            return "".join(str(r.get("text", "")) for r in obj["runs"] if isinstance(r, dict))
+    return ""
+
+
+def _yt_recorrer_videos(nodo, out, seen_ids, max_total, cont_out):
+    if isinstance(nodo, dict):
+        if "videoRenderer" in nodo and isinstance(nodo["videoRenderer"], dict):
+            vr = nodo["videoRenderer"]
+            vid = vr.get("videoId") or ""
+            if len(vid) == 11 and vid not in seen_ids and len(out) < max_total:
+                titulo = limpiar_texto(_yt_extraer_texto(vr.get("title")), 100)
+                canal = limpiar_texto(_yt_extraer_texto(vr.get("ownerText")) or _yt_extraer_texto(vr.get("longBylineText")), 42)
+                dur = limpiar_texto(_yt_extraer_texto(vr.get("lengthText")), 12) or "EN VIVO"
+                vistas = limpiar_texto(_yt_extraer_texto(vr.get("shortViewCountText")) or _yt_extraer_texto(vr.get("viewCountText")), 24)
+                if titulo:
+                    seen_ids.add(vid)
+                    out.append({
+                        "id": vid,
+                        "title": titulo,
+                        "channel": canal or "YouTube",
+                        "duration": dur,
+                        "views": vistas or "YouTube",
+                    })
+                    return
+        if "continuationCommand" in nodo and isinstance(nodo["continuationCommand"], dict):
+            tok = nodo["continuationCommand"].get("token")
+            if tok and not cont_out[0]:
+                cont_out[0] = str(tok)
+        for val in nodo.values():
+            _yt_recorrer_videos(val, out, seen_ids, max_total, cont_out)
+    elif isinstance(nodo, list):
+        for item in nodo:
+            _yt_recorrer_videos(item, out, seen_ids, max_total, cont_out)
+
+
+def _yt_cargar_continuacion(sess, max_total=120):
+    """Carga el siguiente bloque (~20 videos) desde YouTube InnerTube o Piped nextpage."""
+    if len(sess["videos"]) >= max_total:
+        sess["cont"] = None
+        sess["piped_next"] = None
+        return 0
+
+    antes = len(sess["videos"])
+    seen = {v["id"] for v in sess["videos"]}
+
+    # 1) Continuacion oficial de YouTube InnerTube
+    if sess.get("cont") and sess.get("api_key"):
+        token = sess["cont"]
+        sess["cont"] = None
+        try:
+            url = f"https://www.youtube.com/youtubei/v1/search?key={urllib.parse.quote(sess['api_key'], safe='')}"
+            payload = json.dumps({
+                "context": {
+                    "client": {
+                        "clientName": "WEB",
+                        "clientVersion": sess.get("client_ver") or "2.20240520.00.00",
+                        "hl": "es",
+                        "gl": "EC",
+                    }
+                },
+                "continuation": token,
+            }).encode("utf-8")
+            hdrs = dict(BROWSER_HEADERS)
+            hdrs["Content-Type"] = "application/json"
+            hdrs["Origin"] = "https://www.youtube.com"
+            req = urllib.request.Request(url, data=payload, headers=hdrs, method="POST")
+            with urllib.request.urlopen(req, timeout=7, context=SSL_CTX) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            next_c = [None]
+            _yt_recorrer_videos(data, sess["videos"], seen, max_total, next_c)
+            sess["cont"] = next_c[0]
+            return len(sess["videos"]) - antes
+        except Exception as e:
+            print(f"[ARGOS-YT] Continuación YouTube falló: {e}", flush=True)
+            return 0
+
+    # 2) Continuacion Piped API (respaldo)
+    if sess.get("piped_base") and sess.get("piped_next"):
+        np = sess["piped_next"]
+        sess["piped_next"] = None
+        try:
+            q_enc = urllib.parse.quote_plus(sess["query"])
+            np_enc = urllib.parse.quote_plus(np)
+            url = f"{sess['piped_base']}/nextpage/search?nextpage={np_enc}&q={q_enc}&filter=videos"
+            req = urllib.request.Request(url, headers=BROWSER_HEADERS)
+            with urllib.request.urlopen(req, timeout=6, context=SSL_CTX) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            for it in (data.get("items") or []):
+                if len(sess["videos"]) >= max_total:
+                    break
+                u = it.get("url") or ""
+                mv = re.search(r"v=([A-Za-z0-9_-]{11})", u)
+                if not mv or mv.group(1) in seen:
+                    continue
+                seen.add(mv.group(1))
+                dur_s = int(it.get("duration") or 0)
+                dur = f"{dur_s // 60}:{dur_s % 60:02d}" if dur_s > 0 else "Video"
+                sess["videos"].append({
+                    "id": mv.group(1),
+                    "title": limpiar_texto(it.get("title") or "Video", 100),
+                    "channel": limpiar_texto(it.get("uploaderName") or "YouTube", 42),
+                    "duration": dur,
+                    "views": limpiar_texto(f"{it.get('views', '')} vistas", 24),
+                })
+            sess["piped_next"] = data.get("nextpage")
+            return len(sess["videos"]) - antes
+        except Exception as e:
+            print(f"[ARGOS-YT] Continuación Piped falló: {e}", flush=True)
+            return 0
+
+    return 0
+
+
+def buscar_youtube(query, limit=6, page=1):
+    page = max(1, min(page, 25))
+    ql = query.lower().strip()
+    if not ql or ql in ("demo", "demos", "test", "prueba"):
+        if page == 1:
+            return "ARGOS Demos HD 16:9", DEMO_CATALOGO[:limit], False, len(DEMO_CATALOGO)
+        return "ARGOS Demos HD 16:9", [], False, len(DEMO_CATALOGO)
+
+    ahora = time.time()
+    sess = None
+    with _yt_lock:
+        ent = _yt_search_cache.get(ql)
+        if ent and (ahora - ent["ts"]) < CACHE_TTL_SEG:
+            sess = ent
+
+    if sess is None:
+        videos = []
+        seen = set()
+        fuente = "YouTube"
+        api_key = ""
+        client_ver = "2.20240520.00.00"
+        cont_tok = [None]
+        piped_base = None
+        piped_next = None
+
+        try:
+            q = urllib.parse.quote_plus(query)
+            url = f"https://www.youtube.com/results?search_query={q}&hl=es&gl=EC"
+            req = urllib.request.Request(url, headers=BROWSER_HEADERS)
+            with urllib.request.urlopen(req, timeout=8, context=SSL_CTX) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+
+            mk = re.search(r'"INNERTUBE_API_KEY":"([^"]+)"', raw)
+            if mk:
+                api_key = mk.group(1)
+            mv = re.search(r'"INNERTUBE_CLIENT_VERSION":"([^"]+)"', raw)
+            if mv:
+                client_ver = mv.group(1)
+
+            m = re.search(r"var ytInitialData\s*=\s*(\{.*?\});\s*</script>", raw, re.S)
+            if not m:
+                m = re.search(r"ytInitialData\"\s*\]\s*=\s*(\{.*?\});", raw, re.S)
+            if m:
+                data = json.loads(m.group(1))
+                _yt_recorrer_videos(data, videos, seen, 120, cont_tok)
+        except Exception as e:
+            print(f"[ARGOS-YT] Error buscando en YouTube: {e}", flush=True)
+
+        if not videos:
+            for base in ("https://pipedapi.kavin.rocks", "https://pipedapi.tokhmi.xyz"):
+                try:
+                    url = f"{base}/search?q={urllib.parse.quote_plus(query)}&filter=videos"
+                    req = urllib.request.Request(url, headers=BROWSER_HEADERS)
+                    with urllib.request.urlopen(req, timeout=6, context=SSL_CTX) as resp:
+                        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    for it in (data.get("items") or []):
+                        if len(videos) >= 120:
+                            break
+                        u = it.get("url") or ""
+                        mv = re.search(r"v=([A-Za-z0-9_-]{11})", u)
+                        if not mv or mv.group(1) in seen:
+                            continue
+                        seen.add(mv.group(1))
+                        dur_s = int(it.get("duration") or 0)
+                        dur = f"{dur_s // 60}:{dur_s % 60:02d}" if dur_s > 0 else "Video"
+                        videos.append({
+                            "id": mv.group(1),
+                            "title": limpiar_texto(it.get("title") or "Video", 100),
+                            "channel": limpiar_texto(it.get("uploaderName") or "YouTube", 42),
+                            "duration": dur,
+                            "views": limpiar_texto(f"{it.get('views', '')} vistas", 24),
+                        })
+                    if videos:
+                        fuente = "YouTube / Piped"
+                        piped_base = base
+                        piped_next = data.get("nextpage")
+                        break
+                except Exception:
+                    continue
+
+        if not videos:
+            return "Sin resultados", [], False, 0
+
+        sess = {
+            "ts": ahora,
+            "query": query,
+            "source": fuente,
+            "videos": videos,
+            "cont": cont_tok[0],
+            "api_key": api_key,
+            "client_ver": client_ver,
+            "piped_base": piped_base,
+            "piped_next": piped_next,
+        }
+        with _yt_lock:
+            if len(_yt_search_cache) >= 60:
+                _yt_search_cache.clear()
+            _yt_search_cache[ql] = sess
+
+    # Si el usuario pide una pagina que supera lo acumulado, pedir la continuacion oficial
+    start_idx = (page - 1) * limit
+    need = start_idx + limit
+    intentos = 0
+    while len(sess["videos"]) < need and intentos < 2:
+        if not (sess.get("cont") or sess.get("piped_next")):
+            break
+        agregados = _yt_cargar_continuacion(sess, max_total=120)
+        intentos += 1
+        if agregados <= 0:
+            break
+
+    slice_vids = sess["videos"][start_idx : start_idx + limit]
+    total_disp = len(sess["videos"])
+    has_more = (start_idx + limit < total_disp) or (bool(sess.get("cont") or sess.get("piped_next")) and total_disp < 120)
+    return sess["source"], slice_vids, has_more, total_disp
+
+
+def formatear_yt_search(fuente, resultados, page=1, has_more=False, total_disp=0):
+    lineas = [
+        f"SOURCE: {limpiar_texto(fuente, 48)}",
+        f"PAGE: {int(page)}",
+        f"MORE: {1 if has_more else 0}",
+        f"TOTAL: {int(total_disp)}",
+        f"COUNT: {len(resultados)}",
+    ]
+    for r in resultados:
+        lineas.append("---")
+        lineas.append(f"ID: {r['id']}")
+        lineas.append(f"TITLE: {limpiar_texto(r['title'], 100)}")
+        lineas.append(f"CHANNEL: {limpiar_texto(r['channel'], 42)}")
+        lineas.append(f"DURATION: {limpiar_texto(r['duration'], 14)}")
+        lineas.append(f"VIEWS: {limpiar_texto(r['views'], 26)}")
+    lineas.append("END")
+    return "\n".join(lineas) + "\n"
+
+
+# ==================== VIDEO COMPLETO POR VENTANAS + RESPUESTAS ====================
+
+def _descargar_bytes(url, timeout=6):
+    req = urllib.request.Request(url, headers=BROWSER_HEADERS)
+    with urllib.request.urlopen(req, timeout=timeout, context=SSL_CTX) as resp:
+        return resp.read()
+
+
+def _parse_dur_str(txt):
+    """Convierte '3:45' o '1:02:10' o '225' a segundos."""
+    s = (txt or "").strip()
+    if not s:
+        return 0
+    if s.isdigit():
+        return int(s)
+    partes = s.split(":")
+    try:
+        vals = [int(p) for p in partes]
+        if len(vals) == 2:
+            return vals[0] * 60 + vals[1]
+        if len(vals) == 3:
+            return vals[0] * 3600 + vals[1] * 60 + vals[2]
+    except Exception:
+        pass
+    return 0
+
+
+def _resolver_meta_video(video_id):
+    """Resuelve una sola vez la fuente del video (Full Stream, Full Storyboard o Miniaturas HD)."""
+    ahora = time.time()
+    with _yt_lock:
+        ent = _yt_meta_cache.get(video_id)
+        if ent and (ahora - ent[0]) < CACHE_TTL_SEG:
+            _yt_meta_cache.move_to_end(video_id)
+            return ent[1]
+
+    meta = None
+
+    # Nivel 1: Stream real completo con yt-dlp + ffmpeg (decodificado por ventanas de 6s)
+    if HAS_YTDLP and HAS_FFMPEG:
+        try:
+            yt_url = f"https://www.youtube.com/watch?v={video_id}"
+            cmd = [
+                "yt-dlp", "--no-playlist", "--no-warnings",
+                "-f", "worst[ext=mp4]/18/worstvideo[height<=360]/worst",
+                "--get-duration", "-g", yt_url,
+            ]
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+            if p.returncode == 0:
+                lines = [ln.strip() for ln in p.stdout.splitlines() if ln.strip()]
+                stream_url = next((ln for ln in lines if ln.startswith("http")), "")
+                dur_line = next((ln for ln in lines if not ln.startswith("http")), "")
+                if stream_url:
+                    dur_s = _parse_dur_str(dur_line)
+                    if dur_s <= 0:
+                        dur_s = 180
+                    dur_s = min(dur_s, MAX_VIDEO_SEC)
+                    meta = {
+                        "kind": "stream",
+                        "stream_url": stream_url,
+                        "mode": "VIDEO COMPLETO 16:9 (5 FPS)",
+                        "fps": WIN_FPS,
+                        "dur": dur_s,
+                        "total": max(WIN_FRAMES, dur_s * WIN_FPS),
+                        "sub": f"Video real completo 16:9 (64x36 DAC) | youtu.be/{video_id}",
+                    }
+        except Exception as e:
+            print(f"[ARGOS-YT] Nivel 1 (yt-dlp) no disponible para {video_id}: {e}", flush=True)
+
+    # Nivel 2: Storyboard completo de YouTube (decenas de escenas reales a lo largo de todo el video)
+    if meta is None and HAS_PIL:
+        try:
+            url = f"https://www.youtube.com/watch?v={video_id}&hl=es"
+            raw = _descargar_bytes(url, timeout=7).decode("utf-8", errors="replace")
+
+            dur_s = 0
+            ml = re.search(r'"lengthSeconds":"(\d+)"', raw)
+            if ml:
+                dur_s = int(ml.group(1))
+
+            desc = ""
+            md = re.search(r'"shortDescription":"((?:\\.|[^"\\])*)"', raw)
+            if md:
+                try:
+                    desc = limpiar_texto(json.loads('"' + md.group(1) + '"'), 72)
+                except Exception:
+                    desc = ""
+
+            ms = re.search(r'"playerStoryboardSpecRenderer":\{"spec":"([^"]+)"', raw)
+            if ms:
+                spec = ms.group(1).replace("\\u0026", "&").replace("\\/", "/")
+                partes = spec.split("|")
+                if len(partes) >= 2:
+                    base_url = partes[0]
+                    niveles = partes[1:]
+                    elegido = 1 if len(niveles) >= 2 else 0
+                    campos = niveles[elegido].split("#")
+                    if len(campos) >= 8:
+                        tw, th = int(campos[0]), int(campos[1])
+                        total_thumbs = int(campos[2])
+                        cols, rows = int(campos[3]), int(campos[4])
+                        m_name, sigh = campos[6], campos[7]
+                        if tw > 0 and th > 0 and cols > 0 and rows > 0:
+                            pil_tiles = []
+                            max_tiles = 72
+                            por_hoja = cols * rows
+                            hojas_nec = min(5, max(1, (min(total_thumbs, max_tiles) + por_hoja - 1) // por_hoja))
+                            for hoja in range(hojas_nec):
+                                if len(pil_tiles) >= max_tiles:
+                                    break
+                                sb_url = base_url.replace("$L", str(elegido)).replace("$N", m_name.replace("$M", str(hoja)))
+                                sep = "&" if "?" in sb_url else "?"
+                                sb_url = f"{sb_url}{sep}sigh={urllib.parse.quote(sigh, safe='')}"
+                                try:
+                                    sheet = Image.open(io.BytesIO(_descargar_bytes(sb_url, timeout=5)))
+                                    sw, sh = sheet.size
+                                    for r in range(rows):
+                                        for c in range(cols):
+                                            if len(pil_tiles) >= max_tiles or len(pil_tiles) >= total_thumbs:
+                                                break
+                                            x0, y0 = c * tw, r * th
+                                            if x0 + tw <= sw and y0 + th <= sh:
+                                                pil_tiles.append(_letterbox_pil(sheet.crop((x0, y0, x0 + tw, y0 + th)), YT_W, YT_PH))
+                                except Exception:
+                                    break
+                            if len(pil_tiles) >= 4:
+                                meta = {
+                                    "kind": "pil_list",
+                                    "imgs": pil_tiles,
+                                    "mode": "STORYBOARD HD 16:9 (3 FPS)",
+                                    "fps": 3,
+                                    "dur": dur_s if dur_s > 0 else max(1, len(pil_tiles) // 3),
+                                    "total": len(pil_tiles),
+                                    "sub": desc or f"Recorrido completo del video (Storyboard HD) | youtu.be/{video_id}",
+                                }
+        except Exception as e:
+            print(f"[ARGOS-YT] Nivel 2 (storyboard) falló para {video_id}: {e}", flush=True)
+
+    # Nivel 3: 4 capturas oficiales HD en i.ytimg.com con animacion 16:9 Ken Burns (24 frames)
+    if meta is None and HAS_PIL:
+        urls = [
+            f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg",
+            f"https://i.ytimg.com/vi/{video_id}/hq1.jpg",
+            f"https://i.ytimg.com/vi/{video_id}/hq2.jpg",
+            f"https://i.ytimg.com/vi/{video_id}/hq3.jpg",
+        ]
+        imgs = []
+        for u in urls:
+            try:
+                im = Image.open(io.BytesIO(_descargar_bytes(u, timeout=4))).convert("RGB")
+                iw, ih = im.size
+                if ih >= 300:
+                    cy = int(ih * 0.125)
+                    im = im.crop((0, cy, iw, ih - cy))
+                imgs.append(im)
+            except Exception:
+                continue
+        if imgs:
+            pil_frames = []
+            pasos = 6
+            for idx, im in enumerate(imgs):
+                iw, ih = im.size
+                for s in range(pasos):
+                    zoom = 1.0 - (s * 0.022)
+                    nw = max(40, int(iw * zoom))
+                    nh = max(22, int(ih * zoom))
+                    dx = int(((iw - nw) * s) / max(1, pasos - 1)) if (idx % 2 == 0) else int(((iw - nw) * (pasos - 1 - s)) / max(1, pasos - 1))
+                    dy = (ih - nh) // 2
+                    pil_frames.append(_letterbox_pil(im.crop((dx, dy, dx + nw, dy + nh)), YT_W, YT_PH))
+            meta = {
+                "kind": "pil_list",
+                "imgs": pil_frames,
+                "mode": "CAPTURAS HD 16:9 (4 FPS)",
+                "fps": 4,
+                "dur": max(1, len(pil_frames) // 4),
+                "total": len(pil_frames),
+                "sub": f"Fotogramas reales HD 16:9 (Paleta DAC) | youtu.be/{video_id}",
+            }
+
+    if meta is None:
+        m_s, fps, dur, sub, pal_h, fr = generar_demo_hd("DEMO_ONDAS")
+        meta = {
+            "kind": "static",
+            "mode": "RESPALDO HD 16:9",
+            "fps": fps,
+            "dur": dur,
+            "total": len(fr),
+            "sub": f"Instala pillow/yt-dlp/ffmpeg en host | youtu.be/{video_id}",
+            "pal_hex": pal_h,
+            "frames": fr,
+        }
+
+    with _yt_lock:
+        if len(_yt_meta_cache) >= 16:
+            _yt_meta_cache.popitem(last=False)
+        _yt_meta_cache[video_id] = (ahora, meta)
+    return meta
+
+
+def _decodificar_ventana_stream(video_id, meta, win_idx, es_prefetch=False):
+    """Decodifica una ventana de 6 s (30 frames) con deduplicacion por Event y semaforo de 1 ffmpeg."""
+    key = (video_id, win_idx)
+    ahora = time.time()
+    wait_ev = None
+    with _yt_lock:
+        ent = _yt_win_cache.get(key)
+        if ent and (ahora - ent[0]) < CACHE_TTL_SEG:
+            _yt_win_cache.move_to_end(key)
+            return ent[1], ent[2]
+        if key in _yt_win_events:
+            if es_prefetch:
+                return None, None
+            wait_ev = _yt_win_events[key]
+        else:
+            ev = threading.Event()
+            _yt_win_events[key] = ev
+
+    if wait_ev is not None:
+        # Otra peticion o el prefetch ya esta decodificando esta ventana: esperar sin duplicar ffmpeg
+        wait_ev.wait(timeout=13.0)
+        with _yt_lock:
+            ent = _yt_win_cache.get(key)
+            if ent:
+                _yt_win_cache.move_to_end(key)
+                return ent[1], ent[2]
+        return None, None
+
+    pal_hex, frames = None, None
+    try:
+        start_sec = win_idx * WIN_SEC
+        if start_sec >= meta["dur"]:
+            start_sec = 0
+
+        cmd_ff = [
+            "ffmpeg", "-hide_banner", "-loglevel", "error",
+            "-user_agent", BROWSER_HEADERS["User-Agent"],
+            "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "2",
+            "-rw_timeout", "7000000",
+            "-ss", str(start_sec),
+            "-i", meta["stream_url"],
+            "-t", str(WIN_SEC),
+            "-an", "-sn", "-dn",
+            "-vf", (
+                f"fps={WIN_FPS},"
+                f"scale={YT_W}:{YT_PH}:force_original_aspect_ratio=decrease,"
+                f"pad={YT_W}:{YT_PH}:(ow-iw)/2:(oh-ih)/2:black,"
+                "eq=contrast=1.12:saturation=1.22"
+            ),
+            "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+        ]
+
+        acquired = _ffmpeg_sem.acquire(timeout=11.0)
+        if not acquired:
+            return None, None
+        try:
+            pf = subprocess.run(cmd_ff, capture_output=True, timeout=11)
+        except subprocess.TimeoutExpired:
+            print(f"[ARGOS-YT] ffmpeg timeout en {video_id} win={win_idx} (ss={start_sec}s)", flush=True)
+            return None, None
+        except Exception as e:
+            print(f"[ARGOS-YT] ffmpeg error en {video_id} win={win_idx}: {e}", flush=True)
+            return None, None
+        finally:
+            _ffmpeg_sem.release()
+
+        if pf.returncode != 0 or not pf.stdout:
+            return None, None
+
+        frame_sz = YT_W * YT_PH * 3
+        n_fr = len(pf.stdout) // frame_sz
+        if n_fr <= 0:
+            return None, None
+
+        raw = pf.stdout
+        if HAS_PIL:
+            pil_imgs = [
+                Image.frombytes("RGB", (YT_W, YT_PH), raw[i * frame_sz : (i + 1) * frame_sz])
+                for i in range(min(n_fr, WIN_FRAMES))
+            ]
+            pal_hex, frames = convertir_lote_pil(pil_imgs)
+        else:
+            lut = _construir_lut_paleta(CLASSIC_VGA_PAL)
+            pal_hex = pal_a_hex(CLASSIC_VGA_PAL)
+            frames = [
+                rgb_a_frame_halfblock(raw[i * frame_sz : (i + 1) * frame_sz], lut, YT_W, YT_PH)
+                for i in range(min(n_fr, WIN_FRAMES))
+            ]
+
+        if frames:
+            with _yt_lock:
+                if len(_yt_win_cache) >= 10:
+                    _yt_win_cache.popitem(last=False)
+                _yt_win_cache[key] = (time.time(), pal_hex, frames)
+    finally:
+        with _yt_lock:
+            ev = _yt_win_events.pop(key, None)
+            if ev:
+                ev.set()
+
+    return pal_hex, frames
+
+
+def _lanzar_prefetch(video_id, meta, next_win):
+    if next_win * WIN_SEC >= meta["dur"]:
+        return
+    key = (video_id, next_win)
+    with _yt_lock:
+        if key in _yt_win_cache or key in _yt_win_events:
+            return
+
+    def _worker():
+        try:
+            _decodificar_ventana_stream(video_id, meta, next_win, es_prefetch=True)
+        except Exception:
+            pass
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def _fallback_storyboard_o_capturas(video_id):
+    """Si el stream falla a mitad del video, cambia suavemente a Storyboard o Capturas HD."""
+    with _yt_lock:
+        _yt_meta_cache.pop(video_id, None)
+    # Intentar storyboard/miniaturas directamente (sin perder 10 s en yt-dlp otra vez)
+    old_ytdlp = HAS_YTDLP
+    try:
+        # Construir fallback directo desde Level 2/3
+        if HAS_PIL:
+            try:
+                url = f"https://www.youtube.com/watch?v={video_id}&hl=es"
+                raw = _descargar_bytes(url, timeout=6).decode("utf-8", errors="replace")
+                dur_s = 0
+                ml = re.search(r'"lengthSeconds":"(\d+)"', raw)
+                if ml:
+                    dur_s = int(ml.group(1))
+                ms = re.search(r'"playerStoryboardSpecRenderer":\{"spec":"([^"]+)"', raw)
+                if ms:
+                    spec = ms.group(1).replace("\\u0026", "&").replace("\\/", "/")
+                    partes = spec.split("|")
+                    if len(partes) >= 2:
+                        base_url = partes[0]
+                        niveles = partes[1:]
+                        elegido = 1 if len(niveles) >= 2 else 0
+                        campos = niveles[elegido].split("#")
+                        if len(campos) >= 8:
+                            tw, th = int(campos[0]), int(campos[1])
+                            total_thumbs = int(campos[2])
+                            cols, rows = int(campos[3]), int(campos[4])
+                            m_name, sigh = campos[6], campos[7]
+                            pil_tiles = []
+                            max_tiles = 60
+                            por_hoja = max(1, cols * rows)
+                            hojas_nec = min(4, max(1, (min(total_thumbs, max_tiles) + por_hoja - 1) // por_hoja))
+                            for hoja in range(hojas_nec):
+                                if len(pil_tiles) >= max_tiles:
+                                    break
+                                sb_url = base_url.replace("$L", str(elegido)).replace("$N", m_name.replace("$M", str(hoja)))
+                                sep = "&" if "?" in sb_url else "?"
+                                sb_url = f"{sb_url}{sep}sigh={urllib.parse.quote(sigh, safe='')}"
+                                try:
+                                    sheet = Image.open(io.BytesIO(_descargar_bytes(sb_url, timeout=5)))
+                                    sw, sh = sheet.size
+                                    for r in range(rows):
+                                        for c in range(cols):
+                                            if len(pil_tiles) >= max_tiles or len(pil_tiles) >= total_thumbs:
+                                                break
+                                            x0, y0 = c * tw, r * th
+                                            if x0 + tw <= sw and y0 + th <= sh:
+                                                pil_tiles.append(_letterbox_pil(sheet.crop((x0, y0, x0 + tw, y0 + th)), YT_W, YT_PH))
+                                except Exception:
+                                    break
+                            if len(pil_tiles) >= 4:
+                                meta = {
+                                    "kind": "pil_list",
+                                    "imgs": pil_tiles,
+                                    "mode": "STORYBOARD HD 16:9 (3 FPS)",
+                                    "fps": 3,
+                                    "dur": dur_s if dur_s > 0 else max(1, len(pil_tiles) // 3),
+                                    "total": len(pil_tiles),
+                                    "sub": f"Storyboard completo 16:9 (respaldo fluido) | youtu.be/{video_id}",
+                                }
+                                with _yt_lock:
+                                    _yt_meta_cache[video_id] = (time.time(), meta)
+                                return meta
+            except Exception:
+                pass
+    finally:
+        _ = old_ytdlp
+    return None
+
+
+def formatear_yt_batch(video_id, start, count):
+    count = max(1, min(count, 6))
+
+    # 1) Videos Demo integrados (64x36 HD + Paletas DAC propias)
+    if video_id.startswith("DEMO_"):
+        with _yt_lock:
+            ent = _yt_meta_cache.get(video_id)
+            if ent:
+                meta = ent[1]
+            else:
+                mode, fps, dur, sub, pal_hex, fr = generar_demo_hd(video_id)
+                meta = {"mode": mode, "fps": fps, "dur": dur, "total": len(fr), "sub": sub, "pal_hex": pal_hex, "frames": fr}
+                _yt_meta_cache[video_id] = (time.time(), meta)
+        total = meta["total"]
+        start = start % total
+        lote = [meta["frames"][(start + i) % total] for i in range(count)]
+        pal_hex = meta["pal_hex"]
+        return _armar_respuesta_batch(meta["mode"], meta["fps"], meta["dur"], total, start, pal_hex, meta["sub"], lote)
+
+    if not re.match(r"^[A-Za-z0-9_-]{11}$", video_id):
+        return formatear_yt_batch("DEMO_ARGOS", start, count)
+
+    meta = _resolver_meta_video(video_id)
+    total = max(1, meta["total"])
+    start = start % total
+
+    if meta["kind"] == "stream":
+        win_idx = start // WIN_FRAMES
+        off_in_win = start % WIN_FRAMES
+        pal_hex, win_frames = _decodificar_ventana_stream(video_id, meta, win_idx)
+        if not win_frames and win_idx > 0:
+            # Si fallo la ventana siguiente (ej. seek bloqueado por YouTube), reintentar 1 vez con nueva URL o cambiar a Storyboard
+            with _yt_lock:
+                _yt_meta_cache.pop(video_id, None)
+            meta2 = _resolver_meta_video(video_id)
+            if meta2["kind"] == "stream":
+                pal_hex, win_frames = _decodificar_ventana_stream(video_id, meta2, win_idx)
+                meta = meta2
+            else:
+                meta = meta2
+        if not win_frames and meta["kind"] == "stream":
+            fb = _fallback_storyboard_o_capturas(video_id)
+            if fb is not None:
+                meta = fb
+            else:
+                # Ultimo recurso: volver a ventana 0 en cache para no colgar al cliente
+                with _yt_lock:
+                    ent0 = _yt_win_cache.get((video_id, 0))
+                if ent0:
+                    pal_hex, win_frames = ent0[1], ent0[2]
+                    start = 0
+                    off_in_win = 0
+        if win_frames and meta["kind"] == "stream":
+            _lanzar_prefetch(video_id, meta, win_idx + 1)
+            n_w = len(win_frames)
+            if off_in_win >= n_w:
+                off_in_win = n_w - 1
+            disponibles = max(1, min(count, n_w - off_in_win))
+            lote = [win_frames[off_in_win + i] for i in range(disponibles)]
+            # Si llegamos al final real de la ventana (aunque ffmpeg haya dado 29 en vez de 30),
+            # ajustar START para que el cliente salte directo a la siguiente ventana sin pedir frame 29 solo
+            return _armar_respuesta_batch(meta["mode"], meta["fps"], meta["dur"], total, start, pal_hex, meta["sub"], lote)
+
+    if meta["kind"] == "pil_list":
+        imgs = meta["imgs"]
+        total = len(imgs)
+        start = start % total
+        sub_imgs = [imgs[(start + i) % total] for i in range(count)]
+        pal_hex, lote = convertir_lote_pil(sub_imgs)
+        return _armar_respuesta_batch(meta["mode"], meta["fps"], meta["dur"], total, start, pal_hex, meta["sub"], lote)
+
+    # Respaldo estatico
+    fr = meta["frames"]
+    total = len(fr)
+    start = start % total
+    lote = [fr[(start + i) % total] for i in range(count)]
+    return _armar_respuesta_batch(meta["mode"], meta["fps"], meta["dur"], total, start, meta["pal_hex"], meta["sub"], lote)
+
+
+def _armar_respuesta_batch(modo, fps, dur, total, start, pal_hex, sub, lote):
+    out = [
+        f"MODE: {limpiar_texto(modo, 34)}",
+        f"FPS: {fps}",
+        f"DUR: {int(dur)}",
+        f"TOTAL: {int(total)}",
+        f"START: {int(start)}",
+        f"COUNT: {len(lote)}",
+        f"PAL: {pal_hex}",
+        f"SUB: {limpiar_texto(sub, 72)}",
+    ]
+    for fr in lote:
+        out.append("FRAME")
+        out.append(fr)
+    out.append("END")
+    return "\n".join(out) + "\n"
+
+
+# ==============================================================================
+#  SERVIDOR HTTP MULTIUSUARIO
+# ==============================================================================
+
+class ArgosGatewayHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def enviar_texto(self, codigo, texto):
+        data = texto.encode("utf-8", errors="replace")
+        self.send_response(codigo)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(data)
+        self.close_connection = True
+
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        qs = urllib.parse.parse_qs(parsed.query)
+
+        if parsed.path in ("/", "/health"):
+            caps = f"PIL={'SI' if HAS_PIL else 'NO'} FFMPEG={'SI' if HAS_FFMPEG else 'NO'} YTDLP={'SI' if HAS_YTDLP else 'NO'}"
+            self.enviar_texto(200, f"OK ARGOS-GATEWAY v4.2 (Scholar + YouTube HD 16:9 + Paginacion | {caps})\n")
+            return
+
+        if parsed.path == "/search":
+            q = (qs.get("q") or [""])[0].strip()
+            try:
+                n = max(1, min(int((qs.get("n") or [str(MAX_RESULTS)])[0]), MAX_RESULTS))
+            except ValueError:
+                n = MAX_RESULTS
+            try:
+                page = max(1, min(int((qs.get("page") or ["1"])[0]), 100))
+            except ValueError:
+                page = 1
+            if not q:
+                self.enviar_texto(400, "ERROR: falta parametro q\n")
+                return
+            print(f"[ARGOS-SCHOLAR] '{q}' (n={n}, p={page}) desde {self.client_address[0]}", flush=True)
+            fuente, res, has_more, tot = buscar_academico(q, n, page)
+            print(f"[ARGOS-SCHOLAR] -> {len(res)} resultado(s) p={page} more={has_more} via {fuente}", flush=True)
+            self.enviar_texto(200, formatear_respuesta(fuente, res, page=page, has_more=has_more, total_est=tot))
+            return
+
+        if parsed.path == "/yt/search":
+            q = (qs.get("q") or [""])[0].strip()
+            try:
+                n = max(1, min(int((qs.get("n") or ["6"])[0]), 6))
+            except ValueError:
+                n = 6
+            try:
+                page = max(1, min(int((qs.get("page") or ["1"])[0]), 25))
+            except ValueError:
+                page = 1
+            print(f"[ARGOS-YT] Buscando '{q}' (n={n}, p={page}) desde {self.client_address[0]}", flush=True)
+            fuente, res, has_more, tot = buscar_youtube(q, n, page)
+            print(f"[ARGOS-YT] -> {len(res)} video(s) p={page} more={has_more} tot={tot} via {fuente}", flush=True)
+            self.enviar_texto(200, formatear_yt_search(fuente, res, page=page, has_more=has_more, total_disp=tot))
+            return
+
+        if parsed.path == "/yt/batch":
+            vid = (qs.get("v") or ["DEMO_ARGOS"])[0].strip()
+            try:
+                start = max(0, int((qs.get("start") or ["0"])[0]))
+            except ValueError:
+                start = 0
+            try:
+                count = max(1, min(int((qs.get("count") or ["6"])[0]), 6))
+            except ValueError:
+                count = 6
+            print(f"[ARGOS-YT] Batch HD v={vid} start={start} count={count}", flush=True)
+            body = formatear_yt_batch(vid, start, count)
+            self.enviar_texto(200, body)
+            return
+
+        self.enviar_texto(404, "Rutas: /health | /search?q=tema | /yt/search?q=tema | /yt/batch?v=ID\n")
+
+    def log_message(self, fmt, *args):
+        pass
+
+
+def main():
+    puerto = PORT
+    if len(sys.argv) > 1:
+        try:
+            puerto = int(sys.argv[1])
+        except ValueError:
+            pass
+    srv = ThreadingHTTPServer((HOST, puerto), ArgosGatewayHandler)
+    print("===================================================================", flush=True)
+    print("  ARGOS OS - Pasarela Internet v4.2 (Paginación + YouTube HD 16:9 DAC)", flush=True)
+    print(f"  Escuchando en http://0.0.0.0:{puerto}", flush=True)
+    print(f"  Motores: Pillow={HAS_PIL} | ffmpeg={HAS_FFMPEG} | yt-dlp={HAS_YTDLP}", flush=True)
+    print("===================================================================", flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        print("\n[ARGOS-GW] Pasarela detenida.", flush=True)
+        srv.server_close()
+
+
+if __name__ == "__main__":
+    main()
+
