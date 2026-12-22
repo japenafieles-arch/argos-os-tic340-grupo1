@@ -36,7 +36,8 @@ ArgosOS/
 │   ├── apps.c        Aplicaciones
 │   └── juegos.c      Juegos
 ├── nube/             Pasarela Python (Fly.io) usada por scholar y YouTube
-└── historial/        Scripts .sh antiguos (v2 ... colegios) y pasarelas previas
+└── historial/        Scripts .sh antiguos (v2 ... colegios) y pasarelas previas.
+                      primer_avance_v8_3/ es la entrega de noviembre
 ```
 
 ## Requisitos (Ubuntu o WSL)
@@ -198,5 +199,6 @@ uno en [DEPURACION.md](DEPURACION.md). Los más importantes:
 ## Historial
 
 Antes el código vivía dentro de scripts `.sh` que generaban todos los archivos.
-Esos scripts están en `historial/` sin cambios. A partir de ahora la fuente
+Esos scripts están en `historial/` sin cambios. El primer avance que se
+subió a este repositorio (v8.3) está en `historial/primer_avance_v8_3/`. A partir de ahora la fuente
 es `src/` y los cambios se registran con git (`git log`).
