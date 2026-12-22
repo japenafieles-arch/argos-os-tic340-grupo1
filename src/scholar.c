@@ -6,6 +6,7 @@
  *    copiar cita al portapapeles (Ctrl+V) y guardar citas en TIC340FS
  */
 #include "scholar.h"
+#include "multitarea.h"
 #include "descargas.h"
 #include "net.h"
 #include "fs.h"
@@ -220,6 +221,7 @@ void scholar_init(void) {
  * texto: "auto", "10.0.2.2:47810", "mi-app.fly.dev", etc.
  * Devuelve 0 si se aplicó (aunque no se pudiera guardar: ver *err_out). */
 int scholar_configurar_pasarela(const char *texto, const char **err_out) {
+    SECCION_CRITICA;
     if (err_out) *err_out = 0;
     while (*texto == ' ') texto++;
     if (s_empieza(texto, "auto")) {
@@ -274,6 +276,7 @@ static int es_pasarela_argos(const char *h, uint16_t p) {
  * la del PC cambió de puerto. Si la encuentra, la usa durante esta sesión sin
  * tocar pasarela.cfg. Devuelve 0 si la encontró. */
 int scholar_respaldo_local(void) {
+    SECCION_CRITICA;
     if (!net_tiene_ip()) return -1;
     char h[16];
     uint32_t gw = net_mi_gw();

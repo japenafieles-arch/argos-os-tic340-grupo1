@@ -1,3 +1,4 @@
+#include "multitarea.h"
 #include "mem.h"
 #include "fs.h"
 #include "reloj.h"
@@ -142,6 +143,7 @@ void idt_init(void) {
 }
 
 static void detener(const char *motivo, regs_t *r) {
+    multitarea_apagar();       /* Mejora 17: nadie más recibe la CPU */
     kset_color(0x4F);
     kprint("\n EXCEPCIÓN ");
     kprint_dec(r->vector);

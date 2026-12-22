@@ -13,11 +13,16 @@
  * (espera activa): su PCB pasa a BLOQUEADO y queda anotado en la cola del
  * semáforo. El planificador ya no le da turno. Cuando otro hace signal(),
  * el primero de la cola pasa a LISTO y en su siguiente turno continúa.
+ *
+ * Mejora 17: con multitarea apropiativa el reloj podría quitar la CPU a la
+ * mitad de un wait() (entre "valor--" y mirar si es negativo). Por eso cada
+ * operación apaga las interrupciones mientras dura: así es indivisible.
  */
 #include <stdint.h>
 #include "semaforo.h"
 #include "proc.h"
 #include "reloj.h"
+#include "multitarea.h"
 
 /* ---------- Bitácora (anillo con las últimas 8 operaciones) ---------- */
 static char bit_lineas[SEM_BITACORA][64];
@@ -40,6 +45,7 @@ static void s_num(char *d, int *p, int max, int v) {
 }
 
 void sem_bitacora_anotar(const char *quien, const char *texto) {
+    uint32_t f = irq_apagar();
     char *l = bit_lineas[bit_pos];
     int p = 0;
     l[0] = '\0';
@@ -53,10 +59,12 @@ void sem_bitacora_anotar(const char *quien, const char *texto) {
     s_cat(l, &p, 64, texto);
     bit_pos = (bit_pos + 1) % SEM_BITACORA;
     if (bit_n < SEM_BITACORA) bit_n++;
+    irq_restaurar(f);
 }
 
 /* Copia la bitácora de la más vieja a la más nueva. Devuelve cuántas. */
 int sem_bitacora_leer(char out[][64], int max) {
+    uint32_t f = irq_apagar();
     int n = bit_n < max ? bit_n : max;
     int ini = (bit_pos - n + SEM_BITACORA) % SEM_BITACORA;
     for (int i = 0; i < n; i++) {
@@ -65,6 +73,7 @@ int sem_bitacora_leer(char out[][64], int max) {
         while (src[k] && k < 63) { out[i][k] = src[k]; k++; }
         out[i][k] = '\0';
     }
+    irq_restaurar(f);
     return n;
 }
 
@@ -97,11 +106,13 @@ void sem_iniciar(semaforo_t *s, const char *nombre, int valor) {
 }
 
 int sem_wait(semaforo_t *s, int slot) {
+    uint32_t f = irq_apagar();
     int antes = s->valor;
     s->valor--;
     s->total_wait++;
     if (s->valor >= 0) {
         anotar_op(nombre_slot(slot), "wait", s, antes, "pasa");
+        irq_restaurar(f);
         return 1;                                   /* había lugar: sigue */
     }
     /* No hay lugar: el proceso se bloquea y entra a la cola (FIFO) */
@@ -109,10 +120,21 @@ int sem_wait(semaforo_t *s, int slot) {
     s->total_bloqueos++;
     proc_cambiar_estado(slot, PROC_BLOQ);           /* EJECUCIÓN -> BLOQUEADO */
     anotar_op(nombre_slot(slot), "wait", s, antes, "se BLOQUEA");
+    irq_restaurar(f);
     return 0;
 }
 
+/* Mejora 17: wait() completo. Si no hay lugar, el proceso deja la CPU y no
+ * vuelve hasta que otro haga signal(): no pregunta a cada rato. */
+void sem_esperar(semaforo_t *s, int slot) {
+    uint32_t f = irq_apagar();
+    if (!sem_wait(s, slot))
+        while (sem_esperando(s, slot)) multitarea_bloquear();
+    irq_restaurar(f);
+}
+
 int sem_signal(semaforo_t *s, int quien) {
+    uint32_t f = irq_apagar();
     int antes = s->valor;
     s->valor++;
     s->total_signal++;
@@ -121,13 +143,14 @@ int sem_signal(semaforo_t *s, int quien) {
         despertado = s->cola[0];                    /* el primero que llegó */
         for (int i = 1; i < s->n_espera; i++) s->cola[i - 1] = s->cola[i];
         s->n_espera--;
-        proc_cambiar_estado(despertado, PROC_LISTO);   /* BLOQUEADO -> LISTO */
+        multitarea_despertar(despertado);           /* BLOQUEADO -> LISTO */
     }
     char extra[40];
     int p = 0;
     extra[0] = '\0';
     if (despertado >= 0) { s_cat(extra, &p, 40, "despierta a "); s_cat(extra, &p, 40, nombre_slot(despertado)); }
     anotar_op(nombre_slot(quien), "signal", s, antes, extra);
+    irq_restaurar(f);
     return despertado;
 }
 
@@ -138,6 +161,7 @@ int sem_esperando(const semaforo_t *s, int slot) {
 
 /* El usuario se cansó de esperar (Esc): sale de la cola y se deshace su wait */
 void sem_cancelar_espera(semaforo_t *s, int slot) {
+    uint32_t f = irq_apagar();
     for (int i = 0; i < s->n_espera; i++) {
         if (s->cola[i] != slot) continue;
         for (int k = i + 1; k < s->n_espera; k++) s->cola[k - 1] = s->cola[k];
@@ -145,6 +169,7 @@ void sem_cancelar_espera(semaforo_t *s, int slot) {
         s->valor++;
         proc_cambiar_estado(slot, PROC_EJEC);
         sem_bitacora_anotar(nombre_slot(slot), "cancela su espera (Esc)");
-        return;
+        break;
     }
+    irq_restaurar(f);
 }

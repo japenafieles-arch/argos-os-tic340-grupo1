@@ -10,6 +10,7 @@
 #include "audit.h"
 #include "teclado.h"
 #include "servidor_web.h"
+#include "multitarea.h"
 
 extern void kprint(const char *s);
 extern void kputc(char c);
@@ -369,6 +370,7 @@ static int udp_enviar(uint32_t dst_ip, uint16_t src_p, uint16_t dst_p, const uin
  * con_mss = 1 agrega la opción MSS (tamaño máximo de segmento) al SYN+ACK. */
 int net_tcp_enviar(uint32_t dst_ip, uint16_t src_p, uint16_t dst_p, uint32_t seq, uint32_t ack,
                    uint8_t flags, uint16_t ventana, const uint8_t *data, uint16_t dlen, int con_mss) {
+    SECCION_CRITICA;
     uint8_t seg[1480];
     int hlen = (int)sizeof(tcp_hdr_t) + (con_mss ? 4 : 0);
     if (dlen + hlen > (int)sizeof(seg)) return -1;
@@ -639,7 +641,10 @@ static void net_poll_real(void) {
 }
 
 /* Módulo 11: el servidor web revisa la tarjeta de red desde su propio bucle */
-void net_procesar_paquetes(void) { net_poll(); }
+void net_procesar_paquetes(void) {
+    SECCION_CRITICA;
+    net_poll();
+}
 
 /* Mejora 8: lo usa el servidor web en segundo plano */
 int      net_ocupada(void)        { return net_poll_activo > 0; }
@@ -684,6 +689,7 @@ static void dhcp_enviar_pkt(uint8_t msg_type, uint32_t xid, uint32_t req_ip, uin
 }
 
 int net_dhcp(int silencioso) {
+    SECCION_CRITICA;
     if (!net_up) return -1;
     uint32_t xid = 0xA9050001u ^ (reloj_ticks() + 17u);
     dhcp_xid_esp = xid;
@@ -746,6 +752,7 @@ int net_dhcp(int silencioso) {
 
 /* ---------- Inicializacion ---------- */
 int net_init(void) {
+    SECCION_CRITICA;
     for (int i = 0; i < ARP_MAX; i++) arp_cache[i].valido = 0;
     for (int i = 0; i < DNS_CACHE_MAX; i++) dns_cache[i].valido = 0;
     mi_ip = 0; mi_mask = 0; mi_gw = 0; mi_dns = 0;
@@ -824,6 +831,7 @@ static int dns_consultar_servidor(uint32_t dns_ip, const char *dominio, uint32_t
 }
 
 int net_resolver_dns(const char *dominio, uint32_t *ip_out) {
+    SECCION_CRITICA;
     if (!net_tiene_ip()) return -1;
     if (parsear_ip(dominio, ip_out) == 0) return 0;
 
@@ -977,6 +985,7 @@ static void ceder_red_a_primer_plano(void);
 static int net_http_get_ex_real(const char *host, uint16_t port, const char *ruta, char *out_buf, int max_len, int *http_code, int cancel_esc);
 
 int net_http_get_ex(const char *host, uint16_t port, const char *ruta, char *out_buf, int max_len, int *http_code, int cancel_esc) {
+    SECCION_CRITICA;
     ceder_red_a_primer_plano();
     fg_en_uso++;
     int r = net_http_get_ex_real(host, port, ruta, out_buf, max_len, http_code, cancel_esc);
@@ -1024,8 +1033,8 @@ static int net_http_get_ex_real(const char *host, uint16_t port, const char *rut
 
 /* ---------- Descarga HTTP en segundo plano (sin bloquear) ----------
  *
- * ArgosOS es monotarea: net_http_get_ex() deja la CPU esperando hasta que llega
- * toda la respuesta. Para el video eso congelaba la imagen entre tramos.
+ * net_http_get_ex() deja al programa esperando hasta que llega toda la
+ * respuesta. Para el video eso congelaba la imagen entre tramos.
  * Estas funciones reparten la descarga en pasos cortos: el reproductor llama a
  * net_http_async_avanzar() mientras espera el siguiente cuadro (unos 60 ms), y
  * así el tramo siguiente se baja MIENTRAS se ve el actual (doble búfer).
@@ -1067,6 +1076,7 @@ static void ceder_red_a_primer_plano(void) {
 static int http_async_iniciar_comun(const char *host, uint16_t port, const char *ruta, char *out_buf, int max_len);
 
 int net_http_async_iniciar(const char *host, uint16_t port, const char *ruta, char *out_buf, int max_len) {
+    SECCION_CRITICA;
     ceder_red_a_primer_plano();
     fg_en_uso++;                      /* el SYN puede tardar: que la cola no entre */
     int r = http_async_iniciar_comun(host, port, ruta, out_buf, max_len);
@@ -1078,6 +1088,7 @@ int net_http_async_iniciar(const char *host, uint16_t port, const char *ruta, ch
 /* Mejora 9: la cola de descargas pide en segundo plano. Devuelve la
  * "generación" de su pedido (para saber luego si sigue siendo suyo) o <0. */
 int net_http_async_iniciar_fondo(const char *host, uint16_t port, const char *ruta, char *out_buf, int max_len, uint32_t *gen_out) {
+    SECCION_CRITICA;
     if (fg_en_uso || (as_activa && !as_es_fondo)) return -9;   /* la red está ocupada */
     int r = http_async_iniciar_comun(host, port, ruta, out_buf, max_len);
     as_es_fondo = 1;
@@ -1118,6 +1129,7 @@ static int http_async_iniciar_comun(const char *host, uint16_t port, const char 
 }
 
 int net_http_async_avanzar(void) {
+    SECCION_CRITICA;
     if (!as_activa) return as_terminada;
 
     /* Vaciar todo lo que haya llegado (máximo 64 vueltas para no robar tiempo al video) */
@@ -1148,11 +1160,13 @@ int net_http_async_activa(void) {
 }
 
 int net_http_async_resultado(int *http_code) {
+    SECCION_CRITICA;
     if (http_code) *http_code = as_codigo;
     return as_terminada ? as_resultado : -7;
 }
 
 void net_http_async_cancelar(void) {
+    SECCION_CRITICA;
     if (as_activa) http_cerrar();
     as_activa    = 0;
     as_terminada = 0;
@@ -1166,6 +1180,7 @@ int net_http_get(const char *host, uint16_t port, const char *ruta, char *out_bu
 /* ==================== COMANDOS DE CONSOLA ==================== */
 
 void net_cmd_net(const char *args) {
+    SECCION_CRITICA;
     while (*args == ' ') args++;
 
     if (n_igual(args, "dhcp")) {
@@ -1249,6 +1264,7 @@ void net_cmd_net(const char *args) {
 }
 
 void net_cmd_ping(const char *args) {
+    SECCION_CRITICA;
     while (*args == ' ') args++;
     if (!*args) {
         kprint("Uso: ping <ip | dominio>   (ej: ping 10.0.2.2  o  ping google.com)\n");

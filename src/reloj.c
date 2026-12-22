@@ -4,6 +4,7 @@
 #include "reloj.h"
 #include "teclado.h"
 #include "recordatorio.h"
+#include "multitarea.h"
 
 #define PIC1_CMD   0x20
 #define PIC1_DATA  0x21
@@ -35,7 +36,7 @@ static volatile uint32_t pit_ticks = 0;
 static volatile uint32_t sub_ticks = 0;
 static volatile uint32_t uptime_segundos = 0;
 static volatile int irq_encendido = 0;
-static volatile uint8_t  cpu_en_idle = 0;
+static volatile uint8_t  cpu_en_idle = 0;   /* solo antes de multitarea_init() */
 static volatile uint32_t tics_idle_total = 0;
 static volatile uint32_t tics_busy_total = 0;
 static volatile uint32_t win_idle = 0;
@@ -243,7 +244,7 @@ void irq_manejador(irq_regs_t *r) {
 
     if (vec == 32) {
         pit_ticks++;
-        if (cpu_en_idle) {
+        if (cpu_en_idle || multitarea_ociosa()) {
             tics_idle_total++;
             win_idle++;
         } else {
@@ -281,6 +282,12 @@ void irq_manejador(irq_regs_t *r) {
 
     if (vec >= 40) outb(PIC2_CMD, PIC_EOI);
     outb(PIC1_CMD, PIC_EOI);
+
+    /* Mejora 17 (Clases 13 y 14): el planificador. Va DESPUÉS del EOI porque
+     * puede no volver aquí hasta dentro de varios turnos: si el PIC siguiera
+     * esperando el EOI, no llegarían más tics. */
+    if (vec == 32) multitarea_tic();
+    else if (vec == 33) multitarea_tecla();
 }
 
 static void imprimir_2dig(uint32_t v) {
@@ -398,45 +405,15 @@ void reloj_set_tz(int tz) {
 int reloj_get_tz(void) {
     return tz_horas;
 }
-/* Mejora 8 (Clase 13): tarea de fondo en el tiempo ocioso.
- * Cada vez que un programa espera (una tecla, un paquete, un tic), la CPU
- * pasa por reloj_hlt(). Antes de dormirla con "hlt" se le da un turno a la
- * tarea de fondo registrada (el servidor web). Es multitarea cooperativa:
- * el servidor avanza mientras el programa de primer plano espera. */
-/* Mejora 9: ahora puede haber varias tareas de fondo a la vez (el servidor
- * web y el consumidor de la cola de descargas). En cada pausa de la CPU se
- * les da un turno a todas, una detrás de otra (como un Round Robin sin
- * quantum: cada una devuelve el control apenas termina su paso corto). */
-#define MAX_TAREAS_OCIOSAS 4
-static void (*tareas_ociosas[MAX_TAREAS_OCIOSAS])(void);
-static int en_tarea_ociosa = 0;
 
-void reloj_agregar_tarea_ociosa(void (*f)(void)) {
-    if (!f) return;
-    for (int i = 0; i < MAX_TAREAS_OCIOSAS; i++) if (tareas_ociosas[i] == f) return;
-    for (int i = 0; i < MAX_TAREAS_OCIOSAS; i++) {
-        if (!tareas_ociosas[i]) { tareas_ociosas[i] = f; return; }
-    }
-}
-
-void reloj_quitar_tarea_ociosa(void (*f)(void)) {
-    for (int i = 0; i < MAX_TAREAS_OCIOSAS; i++) if (tareas_ociosas[i] == f) tareas_ociosas[i] = 0;
-}
-
-/* Compatibilidad con la Mejora 8: registrar una sola tarea */
-void reloj_set_tarea_ociosa(void (*f)(void)) {
-    reloj_agregar_tarea_ociosa(f);
-}
-
+/* Esperar el siguiente tic o una tecla. Mejora 17: el programa que espera
+ * pasa a Bloqueado y la CPU se le da a otro proceso; si no hay ninguno,
+ * kernel/idle ejecuta "hlt". (Antes, en las mejoras 8 y 9, aquí se llamaba
+ * a las tareas de fondo: multitarea cooperativa.) */
 void reloj_hlt(void) {
     if (!irq_encendido) return;
-    if (!en_tarea_ociosa) {
-        en_tarea_ociosa = 1;          /* no volver a entrar si una tarea espera */
-        for (int i = 0; i < MAX_TAREAS_OCIOSAS; i++)
-            if (tareas_ociosas[i]) tareas_ociosas[i]();
-        en_tarea_ociosa = 0;
-    }
-    cpu_en_idle = 1;
+    if (multitarea_activa()) { multitarea_esperar_irq(); return; }
+    cpu_en_idle = 1;                 /* durante el arranque */
     __asm__ volatile("hlt" ::: "memory");
     cpu_en_idle = 0;
 }

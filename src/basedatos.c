@@ -35,6 +35,7 @@
  */
 #include <stdint.h>
 #include "basedatos.h"
+#include "multitarea.h"
 #include "fs.h"
 #include "teclado.h"
 #include "audit.h"
@@ -86,8 +87,15 @@ typedef struct {
     uint32_t  siguiente;                            /* próximo id (clave primaria) */
 } bd_tabla_t;
 
-static bd_tabla_t T;
-static char texto[MAX_ARCHIVO];      /* el archivo de la tabla, partido en celdas */
+/* Mejora 17: el servidor web puede publicar una tabla mientras el usuario
+ * tiene otra abierta. Cada uno usa su propia copia; "tp" y "texto" dicen
+ * cuál es la actual (bd_a_html las cambia y las deja como estaban). */
+static bd_tabla_t t_usuario, t_web;
+static bd_tabla_t *tp = &t_usuario;
+#define T (*tp)
+static char texto_usuario[MAX_ARCHIVO];      /* el archivo de la tabla, partido en celdas */
+static char texto_web[MAX_ARCHIVO];
+static char *texto = texto_usuario;
 static char salida[MAX_ARCHIVO];     /* la tabla armada para guardarla */
 static char pool[BD_POOL];
 static int  pool_len = 0;
@@ -218,7 +226,7 @@ static const char *bd_cargar(const char *tabla) {
     if (dir < 0) return "Todavía no hay tablas (usa: bd crear o bd ejemplo)";
     char arch[MAX_NOMBRE];
     archivo_de(tabla, arch);
-    int n = fs_leer_en_dir(dir, arch, texto, sizeof(texto));
+    int n = fs_leer_en_dir(dir, arch, texto, MAX_ARCHIVO);
     if (n == -2) return "La tabla no tiene permiso de lectura";
     if (n < 0) return "No existe esa tabla (mira las que hay con: bd tablas)";
     b_cpy(T.nombre, tabla, sizeof(T.nombre));
@@ -846,6 +854,7 @@ static const char *crear_ejemplos(void) {
 }
 
 void bd_cmd(const char *args) {
+    SECCION_CRITICA;
     int argc = partir(args);
     if (argc == 0 || b_igual(argv_bd[0], "ayuda") || b_igual(argv_bd[0], "help")) { ayuda(); return; }
     /* argv_bd[0] es la orden; se corre todo un lugar para que argv_bd[1] sea la tabla */
@@ -1106,6 +1115,7 @@ static void ver_tabla(const char *nombre) {
 
 /* Primera pantalla: lista de tablas */
 void bd_pantalla(void) {
+    SECCION_CRITICA;
     static char nombres[32][BD_MAX_NOMBRE + 1];
     static int  filas_de[32];
     int sel = 0;
@@ -1236,7 +1246,19 @@ static void h_add_dato(const char *s) {      /* escapa < > & " */
     }
 }
 
+static int bd_a_html_real(const char *archivo, char *out, int max);
+
 int bd_a_html(const char *archivo, char *out, int max) {
+    SECCION_CRITICA;
+    int pool_antes = pool_len;
+    tp = &t_web; texto = texto_web;
+    int n = bd_a_html_real(archivo, out, max);
+    tp = &t_usuario; texto = texto_usuario;
+    pool_len = pool_antes;
+    return n;
+}
+
+static int bd_a_html_real(const char *archivo, char *out, int max) {
     char tabla[BD_MAX_NOMBRE + 1];
     int l = b_len(archivo), le = b_len(BD_EXT);
     if (l <= le || l - le > BD_MAX_NOMBRE) return -1;

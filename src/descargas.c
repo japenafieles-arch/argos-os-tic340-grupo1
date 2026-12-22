@@ -27,14 +27,15 @@
  *     wait(llenos): no gasta CPU preguntando a cada rato.
  *   - mutex impide que los dos muevan los índices del búfer a la vez.
  *
- * ArgosOS es monotarea con multitarea cooperativa: el consumidor recibe un
- * turno corto cada vez que la CPU queda ociosa (reloj_hlt). En cada turno
- * hace UN paso (pedir una pantalla, revisar si llegó, guardar) y devuelve
- * el control, así el usuario no nota que hay una descarga en curso.
+ * Mejora 17: el consumidor es un proceso de verdad, con su propia pila (ver
+ * proceso_descargas() y multitarea.c). El Round Robin le da la CPU aunque el
+ * usuario esté calculando algo, y como el reloj puede interrumpir a cualquiera
+ * de los dos en cualquier momento, ahora sí hace falta el mutex del búfer.
  */
 #include <stdint.h>
 #include "descargas.h"
 #include "semaforo.h"
+#include "multitarea.h"
 #include "proc.h"
 #include "reloj.h"
 #include "net.h"
@@ -181,21 +182,20 @@ static void d_kb(uint32_t bytes, char *out) {
 }
 
 /* ======================================================================
- *  Arranque: semáforos, PCB del consumidor y turno en el tiempo ocioso
+ *  Arranque: semáforos y proceso consumidor
  * ====================================================================== */
-static void consumidor_turno(void);
+static void proceso_descargas(void);
+static uint8_t pila_descargas[16384] __attribute__((aligned(16)));
 
 void descargas_init(void) {
     if (iniciado) return;
     sem_iniciar(&vacios, "vacios", DESC_N);   /* N lugares libres */
     sem_iniciar(&llenos, "llenos", 0);        /* 0 pedidos esperando */
     sem_iniciar(&mutex,  "mutex",  1);        /* libre */
-    slot_cons = proc_fondo_crear("descargas");
     c_estado = C_SIN_TRABAJO;
-    if (slot_cons >= 0) proc_fondo_estado(slot_cons, PROC_LISTO);   /* NUEVO -> LISTO */
-    reloj_agregar_tarea_ociosa(consumidor_turno);
     iniciado = 1;
     sem_bitacora_anotar("sistema", "cola creada: vacios=6 llenos=0 mutex=1");
+    slot_cons = multitarea_crear("descargas", proceso_descargas, pila_descargas, sizeof(pila_descargas));
 }
 
 int descargas_en_cola(void) {
@@ -243,7 +243,8 @@ int descargas_encolar(int tipo, int por_id, const char *ref, const char *titulo,
     /* 1) wait(vacios): ¿queda un lugar en el búfer? */
     if (!sem_wait(&vacios, PROC_SLOT_SHELL)) {
         /* Cola llena: la shell queda BLOQUEADA en la cola del semáforo.
-         * Mientras tanto la CPU sigue dando turnos al consumidor (reloj_hlt),
+         * No usa sem_esperar() porque debe seguir atenta a la tecla Esc: mira
+         * el teclado y se duerme 0,1 s. Mientras duerme corre el consumidor,
          * que es quien hará signal(vacios) al sacar un pedido. */
         while (sem_esperando(&vacios, PROC_SLOT_SHELL)) {
             if (dibujar_mientras_espera) dibujar_mientras_espera();
@@ -262,11 +263,9 @@ int descargas_encolar(int tipo, int por_id, const char *ref, const char *titulo,
         proc_cambiar_estado(PROC_SLOT_SHELL, PROC_EJEC);   /* LISTO -> EJECUCIÓN */
     }
 
-    /* 2) wait(mutex): entrar a la sección crítica */
-    while (!sem_wait(&mutex, PROC_SLOT_SHELL)) {
-        while (sem_esperando(&mutex, PROC_SLOT_SHELL)) reloj_hlt();
-    }
-    proc_cambiar_estado(PROC_SLOT_SHELL, PROC_EJEC);
+    /* 2) wait(mutex): entrar a la sección crítica. Si el reloj interrumpió
+     * al consumidor justo dentro de la suya, aquí la shell se bloquea. */
+    sem_esperar(&mutex, PROC_SLOT_SHELL);
 
     /* 3) Sección crítica: dejar el pedido en el búfer circular */
     pedido_t *p = &bufer[entrada];
@@ -303,11 +302,9 @@ static void anotar_hecho(int ok, const char *archivo, const char *nota) {
 
 /* Saca un pedido del búfer (después de pasar wait(llenos)) */
 static void tomar_pedido(void) {
-    proc_fondo_estado(slot_cons, PROC_EJEC);
-    /* wait(mutex): con multitarea cooperativa nunca hay que esperar aquí,
-     * porque el productor no suelta la CPU dentro de su sección crítica.
-     * Igual se pide, como manda el algoritmo. */
-    if (!sem_wait(&mutex, slot_cons)) return;     /* se reintenta en el próximo turno */
+    /* wait(mutex): con multitarea apropiativa el reloj pudo quitarle la CPU
+     * a la shell dentro de su sección crítica; en ese caso aquí se espera. */
+    sem_esperar(&mutex, slot_cons);
     actual = bufer[salida];
     salida = (salida + 1) % DESC_N;
     en_bufer--;
@@ -468,50 +465,28 @@ static int procesar_pantalla(int n) {
     return c_pant >= c_pants;
 }
 
-static void consumidor_turno(void) {
-    if (!iniciado || slot_cons < 0) return;
-    if (pausa_usuario) {                 /* en pausa: no saca ni descarga nada */
-        if (c_estado != C_BLOQ_LLENOS) proc_fondo_estado(slot_cons, PROC_LISTO);
-        return;
-    }
-    uint32_t t0 = reloj_ticks();
-
+/* Un paso de la descarga: pedir una pantalla, revisar si llegó o guardar.
+ * Se llama dentro de la sección crítica del núcleo (usa la red y el disco). */
+static void descargar_paso(void) {
     switch (c_estado) {
-    case C_SIN_TRABAJO:
-        /* wait(llenos): ¿hay algún pedido? Si no, se bloquea y ya no
-         * vuelve a mirar hasta que el productor haga signal(llenos). */
-        proc_fondo_estado(slot_cons, PROC_EJEC);
-        if (sem_wait(&llenos, slot_cons)) tomar_pedido();
-        else { c_estado = C_BLOQ_LLENOS; d_cpy(c_motivo, "", sizeof(c_motivo)); }
-        break;
-
-    case C_BLOQ_LLENOS:
-        /* Bloqueado: no hace nada. Solo sale cuando signal(llenos) lo
-         * saca de la cola del semáforo (su PCB pasa a LISTO). */
-        if (!sem_esperando(&llenos, slot_cons)) tomar_pedido();
-        break;
-
     case C_PEDIR: {
-        if (pausa_usuario || pausa_video) return;
+        if (pausa_video) return;
         if (net_red_ocupada_primer_plano()) return;   /* el usuario usa la red: esperar */
         if (c_no_antes && (int32_t)(reloj_ticks() - c_no_antes) < 0) return;
-        proc_fondo_estado(slot_cons, PROC_EJEC);
         char ruta[320];
         armar_ruta(ruta, sizeof(ruta));
         int r = net_http_async_iniciar_fondo(scholar_gateway_host(), scholar_gateway_port(),
                                              ruta, c_rx, (int)sizeof(c_rx) - 1, &c_gen);
-        if (r == -9) { proc_fondo_estado(slot_cons, PROC_LISTO); return; }
+        if (r == -9) return;
         if (r < 0) {
             c_reintentos++;
             if (c_reintentos >= 3) { fallo("La pasarela no responde"); break; }
             c_no_antes = reloj_ticks() + (uint32_t)(500 * c_reintentos);   /* 5 s, 10 s */
             d_cpy(c_motivo, "La pasarela no responde; reintentando...", sizeof(c_motivo));
-            proc_fondo_estado(slot_cons, PROC_BLOQ);
             break;
         }
         d_cpy(c_motivo, "Descargando...", sizeof(c_motivo));
         c_estado = C_ESPERANDO_RED;
-        proc_fondo_estado(slot_cons, PROC_BLOQ);      /* espera E/S (la red) */
         break;
     }
 
@@ -522,11 +497,9 @@ static void consumidor_turno(void) {
             c_estado = C_PEDIR;
             c_no_antes = reloj_ticks() + 50u;
             d_cpy(c_motivo, "En pausa: estás usando Internet", sizeof(c_motivo));
-            proc_fondo_estado(slot_cons, PROC_LISTO);
             break;
         }
         if (!net_http_async_avanzar()) break;            /* sigue llegando */
-        proc_fondo_estado(slot_cons, PROC_EJEC);
         int code = 0;
         int n = net_http_async_resultado(&code);
         int fin = (n > 0 && code == 200) ? procesar_pantalla(n) : -1;
@@ -537,7 +510,6 @@ static void consumidor_turno(void) {
             if (c_reintentos >= 3) { fallo("La pasarela no respondió bien"); break; }
             c_no_antes = reloj_ticks() + (uint32_t)(300 * c_reintentos);
             c_estado = C_PEDIR;
-            proc_fondo_estado(slot_cons, PROC_LISTO);
             break;
         }
         c_reintentos = 0;
@@ -545,16 +517,36 @@ static void consumidor_turno(void) {
             if (c_recortado) doc_agregar("[ArgosOS guarda hasta 32 KB por archivo: el resto no se descargó]", 66);
             guardar_documento();
             c_estado = C_SIN_TRABAJO;                     /* buscar el siguiente pedido */
-            proc_fondo_estado(slot_cons, PROC_LISTO);
         } else {
             c_pant++;
             c_estado = C_PEDIR;
-            proc_fondo_estado(slot_cons, PROC_LISTO);
         }
         break;
     }
     }
-    proc_fondo_sumar_tics(slot_cons, reloj_ticks() - t0);
+}
+
+/* Mejora 17: el proceso "descargas". Se escribe como en la Clase 17, de
+ * corrido; el que lo interrumpe y lo retoma es el planificador. */
+static void proceso_descargas(void) {
+    slot_cons = multitarea_actual();
+    for (;;) {
+        while (pausa_usuario) multitarea_dormir(5);
+        c_estado = C_BLOQ_LLENOS;
+        d_cpy(c_motivo, "", sizeof(c_motivo));
+        sem_esperar(&llenos, slot_cons);          /* sin pedidos: Bloqueado, 0 % de CPU */
+        while (pausa_usuario) multitarea_dormir(5);
+        tomar_pedido();
+
+        while (c_estado != C_SIN_TRABAJO) {
+            if (!pausa_usuario) {
+                nucleo_entrar();                  /* la red y el disco son compartidos */
+                descargar_paso();
+                nucleo_salir();
+            }
+            multitarea_dormir(1);                 /* mientras llegan los datos */
+        }
+    }
 }
 
 /* ======================================================================
@@ -651,6 +643,7 @@ static void fila_semaforo(int y, const semaforo_t *s, const char *para_que) {
 }
 
 static void dibujar_por_dentro(void) {
+    SECCION_CRITICA;      /* que los datos no cambien mientras se dibujan */
     kvga_barra_titulo("ARGOS - DESCARGAS POR DENTRO (PRODUCTOR-CONSUMIDOR)");
     kvga_limpiar_area(1, 23, kcol_fondo());
 
@@ -682,7 +675,9 @@ static void dibujar_por_dentro(void) {
     char t[64];
     d_cpy(t, "Productor : shell (PID 3)  -> ", sizeof(t));
     kvga_texto_en(4, 15, kcol_fondo(), t);
-    uint8_t e_prod = proc_estado_slot(PROC_SLOT_SHELL);
+    /* La shell es quien dibuja, así que siempre estaría "en Ejecución": se
+     * muestra Bloqueado si está anotada en la cola del semáforo. */
+    uint8_t e_prod = sem_esperando(&vacios, PROC_SLOT_SHELL) ? PROC_BLOQ : proc_estado_slot(PROC_SLOT_SHELL);
     kvga_texto_en(34, 15, e_prod == PROC_BLOQ ? kcol_aviso() : kcol_ok(), nombre_estado(e_prod));
     d_cpy(t, "Consumidor: descargas (PID ", sizeof(t));
     d_cat_num(t, proc_pid_slot(slot_cons), sizeof(t));
@@ -766,6 +761,7 @@ static void pantalla_por_dentro(char *aviso) {
 
 /* ---------- Pantalla principal de Descargas ---------- */
 static void dibujar_descargas(int sel, const char *aviso) {
+    SECCION_CRITICA;
     kvga_barra_titulo("ARGOS - DESCARGAS");
     kvga_limpiar_area(1, 23, kcol_fondo());
 

@@ -2,7 +2,7 @@
 #define PROC_H
 #include <stdint.h>
 
-#define MAX_PROCS  16   /* Mejora 4: antes 10; 8..15 para procesos de fondo */
+#define MAX_PROCS  20   /* Mejora 17: antes 16; 8..19 para procesos de fondo */
 
 #define PROC_LIBRE 0
 #define PROC_NUEVO 1
@@ -35,13 +35,15 @@ int      proc_obtener_snapshot(pcb_t *out, int max_out);
 int  proc_fondo_crear(const char *nombre);
 void proc_fondo_estado(int slot, uint8_t estado);
 void proc_fondo_liberar(int slot);
-void proc_fondo_sumar_tics(int slot, uint32_t tics);   /* Mejora 8 */
 
 /* Mejora 9: los semáforos bloquean y despiertan procesos (también la shell) */
 #define PROC_SLOT_SHELL 3
+#define PROC_SLOT_IDLE  0          /* Mejora 17: kernel/idle, corre si no hay nadie listo */
+#define PROC_FONDO_PRIMERO 8
 void proc_cambiar_estado(int slot, uint8_t estado);
 const char *proc_nombre_slot(int slot);
 uint32_t    proc_pid_slot(int slot);
 uint8_t     proc_estado_slot(int slot);
+pcb_t      *proc_pcb(int slot);            /* Mejora 17: para el planificador */
 
 #endif

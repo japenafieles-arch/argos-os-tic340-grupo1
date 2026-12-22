@@ -28,6 +28,7 @@ void sem_iniciar(semaforo_t *s, const char *nombre, int valor);
 int  sem_wait(semaforo_t *s, int slot);            /* 1 = pasó, 0 = quedó bloqueado */
 int  sem_signal(semaforo_t *s, int quien);        /* slot despertado o -1 */
 int  sem_esperando(const semaforo_t *s, int slot); /* 1 = sigue en la cola */
+void sem_esperar(semaforo_t *s, int slot);        /* wait() que de verdad bloquea (Mejora 17) */
 void sem_cancelar_espera(semaforo_t *s, int slot); /* sale de la cola sin pasar */
 
 /* Bitácora de las últimas operaciones (para la pantalla "Ver por dentro") */

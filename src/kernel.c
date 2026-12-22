@@ -6,6 +6,7 @@
 #include "recordatorio.h"
 #include "reloj.h"
 #include "proc.h"
+#include "multitarea.h"
 #include "audit.h"
 #include "net.h"
 #include "scholar.h"
@@ -1030,8 +1031,8 @@ static const char * const lista_comandos[] = {
     "clear", "clip", "conversor", "convertir", "cp", "cronometro", "culebrita", "date", "descargar", "descargas", "df", "dns",
     "echo", "edit", "ejecutar", "find", "guardar", "help", "hora", "http",
     "inicio", "juegos", "kbd", "limpiar", "log", "logo", "logout", "ls",
-    "mem", "menu", "mkdir", "monitor", "mv", "net", "ping", "pomodoro",
-    "papelera", "proc", "ps", "pwd", "reboot", "restaurar", "recordar", "recordatorios", "reiniciar", "rendimiento", "rma", "rme", "run",
+    "mem", "menu", "mkdir", "monitor", "multitarea", "mv", "net", "ping", "pomodoro",
+    "papelera", "proc", "ps", "pwd", "quantum", "reboot", "restaurar", "recordar", "recordatorios", "reiniciar", "rendimiento", "rma", "rme", "run",
     "save", "sched", "scholar", "servidor", "sh", "shutdown", "sleep", "snake", "stat",
     "suspend", "suspender", "sysinfo", "tareas", "teclado", "tema", "timer",
     "top", "touch", "tree", "tutorial", "uptime", "users", "usuarios", "web", "whoami", "write",
@@ -1596,6 +1597,7 @@ static void mostrar_ayuda(void) {
     ayuda_linea("save / autoguardado", "Guarda solo lo modificado; autoguardado [on|off|s]");
     ayuda_linea("date [tz] / uptime", "Reloj real CMOS/RTC y tics del timer PIT (IRQ0)");
     ayuda_linea("ps / proc demo", "Tabla PCB (ps [pcb <id>]) y cambio de contexto real");
+    ayuda_linea("multitarea / quantum", "Round Robin real en vivo (estado | prueba) y su turno");
     ayuda_linea("sched [q] [ll,r..]", "Diagrama de Gantt y métricas FCFS, SJF y RR");
     ayuda_linea("mem / seg / pag", "Memoria: mem | mem seg | mem pag <m> <refs>");
     ayuda_linea("net [dhcp | arp]", "Estado de red e1000, DHCP y caché ARP");
@@ -2049,6 +2051,8 @@ static void ejecutar_comando_simple(const char *linea_in) {
         else kprint("Uso: proc demo\n");
     }
     else if (igual(cmd, "sched")) proc_cmd_sched(arg);
+    else if (igual(cmd, "multitarea")) multitarea_cmd(arg);           /* Mejora 17 */
+    else if (igual(cmd, "quantum")) multitarea_cmd_quantum(arg);      /* Mejora 17 */
     else if (igual(cmd, "net")) net_cmd_net(arg);
     else if (igual(cmd, "ping")) net_cmd_ping(arg);
     else if (igual(cmd, "dns")) net_cmd_dns(arg);
@@ -2130,6 +2134,7 @@ void kernel_main(uint32_t magic, uint32_t mbi_dir) {
     kprint("Iniciando hardware de red (PCI + Intel e1000 + DHCP)...\n");
     net_init();
     scholar_init();
+    multitarea_init();     /* Mejora 17: desde aquí el reloj reparte la CPU */
     descargas_init();      /* Mejora 9: semáforos y proceso consumidor */
     audit_registrar(LOG_INFO, "sistema", "ARRANQUE",
                     estado_fs == 0 ? "Kernel listo + TIC340FS ATA" :

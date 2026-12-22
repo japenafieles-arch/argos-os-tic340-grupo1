@@ -106,16 +106,15 @@ void proc_init(void) {
 
 /* =====================================================================
  * Mejora 4 (Clases 13 y 14): procesos de fondo.
- * Los recordatorios ocupan las posiciones 8..15 de la tabla de PCB.
+ * Los recordatorios ocupan posiciones desde la 8 en la tabla de PCB.
  * No tienen pila propia ni cambio de contexto: su "trabajo" lo hace la
- * IRQ0. Solo se usa el PCB para mostrar su estado real en "ps":
+ * IRQ0. (El servidor web y las descargas sí tienen pila: Mejora 17.) Solo se usa el PCB para mostrar su estado real en "ps":
  *   Bloqueado (esperando el timer) -> Listo (le llegó la hora) -> Terminado
  * ===================================================================== */
-#define FONDO_PRIMER_SLOT 8
 static uint32_t siguiente_pid_fondo = 100;
 
 int proc_fondo_crear(const char *nombre) {
-    for (int i = FONDO_PRIMER_SLOT; i < MAX_PROCS; i++) {
+    for (int i = PROC_FONDO_PRIMERO; i < MAX_PROCS; i++) {
         if (pcbs[i].estado == PROC_LIBRE) {
             registrar_pcb(i, siguiente_pid_fondo++, 3 /* padre: shell */, PROC_NUEVO,
                           3, 0, (uint32_t)proc_fondo_crear, nombre);
@@ -126,17 +125,10 @@ int proc_fondo_crear(const char *nombre) {
 }
 
 void proc_fondo_estado(int slot, uint8_t estado) {
-    if (slot < FONDO_PRIMER_SLOT || slot >= MAX_PROCS) return;
+    if (slot < PROC_FONDO_PRIMERO || slot >= MAX_PROCS) return;
     if (pcbs[slot].estado == PROC_LIBRE) return;
     pcbs[slot].estado = estado;
     pcbs[slot].cambios_ctx++;
-}
-
-/* Mejora 8: el servidor web suma tics de CPU cuando trabaja */
-void proc_fondo_sumar_tics(int slot, uint32_t tics) {
-    if (slot < FONDO_PRIMER_SLOT || slot >= MAX_PROCS) return;
-    if (pcbs[slot].estado == PROC_LIBRE) return;
-    pcbs[slot].tics_cpu += tics;
 }
 
 /* Mejora 9: un semáforo cambia el estado de quien espera o despierta.
@@ -154,6 +146,11 @@ const char *proc_nombre_slot(int slot) {
     return pcbs[slot].nombre;
 }
 
+/* Mejora 17: el planificador (multitarea.c) lee y cambia el PCB directamente */
+pcb_t *proc_pcb(int slot) {
+    return &pcbs[slot];
+}
+
 uint32_t proc_pid_slot(int slot) {
     if (slot < 0 || slot >= MAX_PROCS) return 0;
     return pcbs[slot].pid;
@@ -165,7 +162,7 @@ uint8_t proc_estado_slot(int slot) {
 }
 
 void proc_fondo_liberar(int slot) {
-    if (slot < FONDO_PRIMER_SLOT || slot >= MAX_PROCS) return;
+    if (slot < PROC_FONDO_PRIMERO || slot >= MAX_PROCS) return;
     pcbs[slot].estado = PROC_LIBRE;
 }
 
@@ -182,13 +179,12 @@ static void sincronizar_pcbs_sistema(void) {
     uint32_t sp = leer_esp();
     uint32_t cr3 = leer_cr3();
     for (int i = 0; i < 5; i++) pcbs[i].cr3 = cr3;
-    pcbs[0].tics_cpu = reloj_tics_idle();
     pcbs[1].tics_cpu = 1;
     pcbs[2].tics_cpu = tics;
     pcbs[3].esp = sp;
     pcbs[3].eip = (uint32_t)proc_cmd_ps;
-    pcbs[3].tics_cpu = reloj_tics_busy();
-    pcbs[3].cambios_ctx++;
+    /* Mejora 17: los tics y los cambios de contexto de kernel/idle, la shell
+     * y los procesos de fondo ya son reales: los cuenta multitarea.c */
 }
 
 static int parsear_uint(const char *s, uint32_t *out) {
@@ -298,7 +294,7 @@ void proc_cmd_ps(const char *args) {
 
     kset_color(C_TENUE);
     kprint("STAT: R=Ejecutando/Listo  S=Bloqueado/Dormido  Z=Terminado\n");
-    kprint("Más detalle: ps pcb <pid>  |  proc demo  |  sched\n");
+    kprint("Más detalle: ps pcb <pid>  |  multitarea  |  sched\n");
     kset_color(C_NORMAL);
 }
 

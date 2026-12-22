@@ -1,4 +1,5 @@
 #include "fs.h"
+#include "multitarea.h"
 #include "ata.h"
 #include "teclado.h"
 #include "audit.h"
@@ -180,6 +181,7 @@ static void fat_vaciar(void) {
 }
 
 int fs_bloques_libres(void) {
+    SECCION_CRITICA;
     int n = 0;
     for (int b = 0; b < FS_NUM_BLOQUES; b++) if (fat[b] == FAT_LIBRE) n++;
     return n;
@@ -829,6 +831,7 @@ static int fs_load(void) {
 }
 
 int fs_init(void) {
+    SECCION_CRITICA;
     for (int i = 0; i < MAX_NODOS; i++) {
         nodos[i].tipo = NODO_LIBRE;
         nodos[i].padre = -1;
@@ -867,6 +870,7 @@ int fs_estado_disco(void) {
 }
 
 void fs_contar_nodos(int *usados, int *archivos, int *dirs, uint32_t *bytes) {
+    SECCION_CRITICA;
     int u = 0, a = 0, d = 0;
     uint32_t b = 0;
     for (int i = 0; i < MAX_NODOS; i++) {
@@ -940,6 +944,7 @@ static void imprimir_ruta_nodo(int16_t id) {
 }
 
 int fs_listar_candidatos(const char *prefijo, int solo_dirs, int solo_archs, const char *out[], int max_out) {
+    SECCION_CRITICA;
     if (!dir_permiso(PERM_R)) return 0;
     int n = 0;
     for (int i = 0; i < MAX_NODOS && n < max_out; i++) {
@@ -954,6 +959,7 @@ int fs_listar_candidatos(const char *prefijo, int solo_dirs, int solo_archs, con
 }
 
 int fs_mkdir(const char *nombre) {
+    SECCION_CRITICA;
     if (!puede_escribir_rol()) return -1;
     if (!nombre_valido(nombre)) return -1;
     if (!dir_permiso(PERM_W)) {
@@ -976,6 +982,7 @@ int fs_mkdir(const char *nombre) {
 }
 
 int fs_touch(const char *nombre) {
+    SECCION_CRITICA;
     if (!puede_escribir_rol()) return -1;
     if (!nombre_valido(nombre)) return -1;
     if (!dir_permiso(PERM_W)) {
@@ -997,6 +1004,7 @@ int fs_touch(const char *nombre) {
 }
 
 int fs_write(const char *nombre, const char *contenido) {
+    SECCION_CRITICA;
     if (!puede_escribir_rol()) return -1;
     int i = buscar(nombre, dir_actual);
     if (i == -1 || nodos[i].tipo != NODO_ARCH) {
@@ -1016,6 +1024,7 @@ int fs_write(const char *nombre, const char *contenido) {
 }
 
 int fs_cat(const char *nombre) {
+    SECCION_CRITICA;
     int i = buscar(nombre, dir_actual);
     if (i == -1 || nodos[i].tipo != NODO_ARCH) {
         kprint("Error: archivo no encontrado.\n");
@@ -1227,6 +1236,7 @@ static const char *edit_reemplazar(editor_t *e) {
 }
 
 int fs_copiar_a_clip(const char *nombre) {
+    SECCION_CRITICA;
     int i = buscar(nombre, dir_actual);
     if (i == -1 || nodos[i].tipo != NODO_ARCH) {
         kprint("Error: archivo '"); kprint(nombre); kprint("' no encontrado.\n");
@@ -1251,6 +1261,7 @@ int fs_copiar_a_clip(const char *nombre) {
 }
 
 int fs_edit(const char *nombre) {
+    SECCION_CRITICA;
     if (!puede_escribir_rol()) return -1;
     int recien_creado = 0;
     int i = buscar(nombre, dir_actual);
@@ -1455,6 +1466,7 @@ int fs_edit(const char *nombre) {
 }
 
 int fs_chmod(const char *modo_str, const char *nombre) {
+    SECCION_CRITICA;
     if (rol_actual != ROL_ADMIN) {
         audit_registrar(LOG_ALERT, kernel_usuario_corto(), "DENEGADO", "chmod no autorizado");
         kprint("Permiso denegado: solo el Administrador puede cambiar permisos.\n");
@@ -1496,6 +1508,7 @@ int fs_chmod(const char *modo_str, const char *nombre) {
 
 /* Copiar archivo: cp <origen> <destino | directorio> */
 int fs_cp(const char *origen, const char *destino) {
+    SECCION_CRITICA;
     if (!puede_escribir_rol()) return -1;
 
     int src = buscar(origen, dir_actual);
@@ -1604,6 +1617,7 @@ int fs_cp(const char *origen, const char *destino) {
 
 /* Mover o renombrar archivo/directorio: mv <origen> <nuevo_nombre | directorio> */
 int fs_mv(const char *origen, const char *destino) {
+    SECCION_CRITICA;
     if (!puede_escribir_rol()) return -1;
     if (!dir_permiso(PERM_W)) {
         kprint("Permiso denegado: el directorio actual no permite escritura (w).\n");
@@ -1713,6 +1727,7 @@ static void find_rec(int16_t padre, const char *patron, int *total) {
 }
 
 void fs_find(const char *patron) {
+    SECCION_CRITICA;
     if (!patron || !patron[0]) {
         kprint("Uso: find <texto>   (busca en nombres y contenido de archivos)\n");
         return;
@@ -1733,6 +1748,7 @@ void fs_find(const char *patron) {
 }
 
 int fs_stat(const char *nombre) {
+    SECCION_CRITICA;
     if (scmp(nombre, "/") == 0 || (scmp(nombre, ".") == 0 && dir_actual == -1)) {
         int hijos = 0;
         for (int i = 0; i < MAX_NODOS; i++)
@@ -1805,6 +1821,7 @@ int fs_stat(const char *nombre) {
 }
 
 void fs_df(void) {
+    SECCION_CRITICA;
     int usados = 0, archs = 0, dirs = 0;
     uint32_t bytes_usados = 0;
     fs_contar_nodos(&usados, &archs, &dirs, &bytes_usados);
@@ -1869,6 +1886,7 @@ void fs_df(void) {
 }
 
 void fs_ls(const char *ruta) {
+    SECCION_CRITICA;
     int16_t d = dir_actual;
     if (ruta && ruta[0] && resolver_dir(ruta, &d) != 0) return;
     if (d != -1 && !(nodos[d].permisos & PERM_R)) {
@@ -1890,6 +1908,7 @@ void fs_ls(const char *ruta) {
 }
 
 void fs_tree(int16_t padre, int nivel) {
+    SECCION_CRITICA;
     if (padre == -1 && nivel == 0) kprint("/\n");
     for (int i = 0; i < MAX_NODOS; i++) {
         if (nodos[i].tipo != NODO_LIBRE && nodos[i].padre == padre) {
@@ -1948,6 +1967,7 @@ static int resolver_dir(const char *ruta, int16_t *salida) {
 }
 
 int fs_cd(const char *ruta) {
+    SECCION_CRITICA;
     int16_t d;
     if (resolver_dir(ruta, &d) != 0) return -1;
     dir_actual = d;
@@ -1955,6 +1975,7 @@ int fs_cd(const char *ruta) {
 }
 
 int fs_rma(const char *nombre) {
+    SECCION_CRITICA;
     if (!puede_eliminar_rol("archivos")) return -1;
     if (!dir_permiso(PERM_W)) {
         kprint("Permiso denegado: el directorio actual no permite escritura (w).\n");
@@ -1985,6 +2006,7 @@ int fs_rma(const char *nombre) {
 }
 
 int fs_rme(const char *nombre) {
+    SECCION_CRITICA;
     if (!puede_eliminar_rol("directorios")) return -1;
     if (!dir_permiso(PERM_W)) {
         kprint("Permiso denegado: el directorio actual no permite escritura (w).\n");
@@ -2170,6 +2192,7 @@ static uint32_t sectores_posibles(void) {
 /* Mejora 3: lo llama teclado_getkey() mientras espera una tecla.
  * Ese momento es seguro: ninguna operación del FS está a medias. */
 void fs_autoguardado_tick(void) {
+    SECCION_CRITICA;
     if (!autoguardado_on || !fs_dirty || autoguardado_error) return;
     if (rol_actual == ROL_INVITADO || fs_disco_st == -2) return;
     if (reloj_uptime_seg() - t_ultimo_guardado < autoguardado_seg) return;
@@ -2184,6 +2207,7 @@ void fs_autoguardado_tick(void) {
 
 /* Comando: autoguardado [on | off | <segundos>] */
 void fs_cmd_autoguardado(const char *args) {
+    SECCION_CRITICA;
     while (*args == ' ') args++;
     if (scmp(args, "on") == 0) autoguardado_on = 1;
     else if (scmp(args, "off") == 0) autoguardado_on = 0;
@@ -2223,6 +2247,7 @@ void fs_cmd_autoguardado(const char *args) {
 }
 
 int fs_save(void) {
+    SECCION_CRITICA;
     if (!puede_escribir_rol()) return -1;
     const char *err = 0;
     if (escribir_fs_completo(&err) != 0) {
@@ -2239,10 +2264,12 @@ int fs_save(void) {
 }
 
 void fs_pwd(void) {
+    SECCION_CRITICA;
     imprimir_ruta_nodo(dir_actual);
 }
 
 int fs_guardar_silencioso(const char *nombre, const char *contenido, const char **err_out) {
+    SECCION_CRITICA;
     if (rol_actual == ROL_INVITADO) {
         audit_registrar(LOG_ALERT, kernel_usuario_corto(), "DENEGADO", "Invitado intento guardar cita");
         if (err_out) *err_out = "Permiso denegado: invitado es solo lectura";
@@ -2311,6 +2338,7 @@ static void ruta_str_rec(int16_t d, char *out, int *pos, int max_len) {
 }
 
 void fs_ruta_actual_str(char *out, int max_len) {
+    SECCION_CRITICA;
     if (!out || max_len < 2) return;
     if (dir_actual == -1) {
         out[0] = '/';
@@ -2324,6 +2352,7 @@ void fs_ruta_actual_str(char *out, int max_len) {
 
 /* Lista primero carpetas y luego archivos del directorio actual */
 int fs_listar_dir_actual(fs_item_t *out, int max_out) {
+    SECCION_CRITICA;
     if (!dir_permiso(PERM_R)) return -1;
     int n = 0;
     for (int fase = 0; fase < 2; fase++) {
@@ -2343,6 +2372,7 @@ int fs_listar_dir_actual(fs_item_t *out, int max_out) {
 }
 
 int fs_leer_archivo_buf(const char *nombre, char *out, int max_len) {
+    SECCION_CRITICA;
     int i = buscar(nombre, dir_actual);
     if (i == -1 || nodos[i].tipo != NODO_ARCH) return -1;
     if (!(nodos[i].permisos & PERM_R)) return -2;
@@ -2350,6 +2380,7 @@ int fs_leer_archivo_buf(const char *nombre, char *out, int max_len) {
 }
 
 int fs_mkdir_silencioso(const char *nombre, const char **err_out) {
+    SECCION_CRITICA;
     if (rol_actual == ROL_INVITADO) {
         audit_registrar(LOG_ALERT, kernel_usuario_corto(), "DENEGADO", "Invitado intento crear carpeta");
         if (err_out) *err_out = "Modo Invitado: solo tienes permiso de lectura";
@@ -2433,11 +2464,13 @@ static int en_papelera(int i) {
 }
 
 int fs_es_papelera_o_dentro(int16_t id) {
+    SECCION_CRITICA;
     if (id < 0 || id >= MAX_NODOS) return 0;
     return en_papelera(id);
 }
 
 int fs_dir_actual_es_papelera(void) {
+    SECCION_CRITICA;
     int16_t pap = papelera_id(0);
     return pap != -1 && dir_actual == pap;
 }
@@ -2572,6 +2605,7 @@ static int borrar_para_siempre(int i) {
 
 /* Lista lo que hay en la papelera con su carpeta original */
 int fs_papelera_listar(fs_papelera_item_t *out, int max_out) {
+    SECCION_CRITICA;
     int16_t pap = papelera_id(0);
     if (pap == -1) return 0;
     int n = 0;
@@ -2600,6 +2634,7 @@ int fs_papelera_listar(fs_papelera_item_t *out, int max_out) {
 
 /* Devuelve el elemento a su carpeta. En *destino deja la ruta final. */
 int fs_papelera_restaurar(const char *nombre, char *destino, int max_dest, const char **err) {
+    SECCION_CRITICA;
     if (rol_actual == ROL_INVITADO) {
         if (err) *err = "Modo Invitado: solo tienes permiso de lectura";
         return -1;
@@ -2651,6 +2686,7 @@ int fs_papelera_restaurar(const char *nombre, char *destino, int max_dest, const
 
 /* Borra para siempre un elemento de la papelera (solo Administrador) */
 int fs_papelera_borrar(const char *nombre, const char **err) {
+    SECCION_CRITICA;
     if (rol_actual != ROL_ADMIN) {
         if (err) *err = "Solo el Administrador puede borrar para siempre";
         return -1;
@@ -2670,6 +2706,7 @@ int fs_papelera_borrar(const char *nombre, const char **err) {
 
 /* Vacía la papelera. Devuelve cuántos nodos se liberaron (o -1) */
 int fs_papelera_vaciar(const char **err) {
+    SECCION_CRITICA;
     if (rol_actual != ROL_ADMIN) {
         if (err) *err = "Solo el Administrador puede vaciar la Papelera";
         return -1;
@@ -2687,6 +2724,7 @@ int fs_papelera_vaciar(const char **err) {
 
 /* Cuántos elementos (nodos) ocupa la papelera */
 int fs_papelera_ocupacion(void) {
+    SECCION_CRITICA;
     int16_t pap = papelera_id(0);
     if (pap == -1) return 0;
     int n = 0;
@@ -2713,6 +2751,7 @@ static int eliminar_o_papelera(int i, const char **err) {
 }
 
 int fs_eliminar_silencioso(const char *nombre, const char **err_out) {
+    SECCION_CRITICA;
     if (rol_actual == ROL_INVITADO) {
         audit_registrar(LOG_ALERT, kernel_usuario_corto(), "DENEGADO", "Invitado intento eliminar");
         if (err_out) *err_out = "Modo Invitado: no puedes eliminar elementos";
@@ -2748,10 +2787,12 @@ int fs_eliminar_silencioso(const char *nombre, const char **err_out) {
  * excepción. No revisa el rol: los cambios son del usuario que estaba
  * trabajando y es mejor no perderlos. */
 int fs_guardado_emergencia(const char **err_out) {
+    SECCION_CRITICA;
     return escribir_fs_completo(err_out);
 }
 
 int fs_save_silencioso(const char **err_out) {
+    SECCION_CRITICA;
     if (rol_actual == ROL_INVITADO) {
         audit_registrar(LOG_ALERT, kernel_usuario_corto(), "DENEGADO", "Invitado intento guardar disco");
         if (err_out) *err_out = "Modo Invitado: solo lectura (no puedes guardar)";
@@ -2767,6 +2808,7 @@ int fs_fue_migrado_v1(void) {
 }
 
 int fs_ir_a_dir(int16_t dir_id) {
+    SECCION_CRITICA;
     if (dir_id == -1) { dir_actual = -1; return 0; }
     if (dir_id < 0 || dir_id >= MAX_NODOS || nodos[dir_id].tipo != NODO_DIR) return -1;
     if (!(nodos[dir_id].permisos & PERM_X)) return -1;
@@ -2790,6 +2832,7 @@ static int validar_nombre_sil(const char *nombre, const char **err_out) {
 }
 
 int fs_renombrar_silencioso(const char *origen, const char *nuevo_nombre, const char **err_out) {
+    SECCION_CRITICA;
     if (rol_actual == ROL_INVITADO) {
         audit_registrar(LOG_ALERT, kernel_usuario_corto(), "DENEGADO", "Invitado intento renombrar");
         if (err_out) *err_out = "Modo Invitado: solo tienes permiso de lectura";
@@ -2821,6 +2864,7 @@ int fs_renombrar_silencioso(const char *origen, const char *nuevo_nombre, const 
 }
 
 int fs_copiar_silencioso(const char *origen, const char *destino, const char **err_out) {
+    SECCION_CRITICA;
     if (rol_actual == ROL_INVITADO) {
         audit_registrar(LOG_ALERT, kernel_usuario_corto(), "DENEGADO", "Invitado intento copiar");
         if (err_out) *err_out = "Modo Invitado: solo tienes permiso de lectura";
@@ -2912,6 +2956,7 @@ int fs_copiar_silencioso(const char *origen, const char *destino, const char **e
 }
 
 int fs_mover_silencioso(const char *origen, const char *destino, const char **err_out) {
+    SECCION_CRITICA;
     if (rol_actual == ROL_INVITADO) {
         audit_registrar(LOG_ALERT, kernel_usuario_corto(), "DENEGADO", "Invitado intento mover");
         if (err_out) *err_out = "Modo Invitado: solo tienes permiso de lectura";
@@ -2997,6 +3042,7 @@ static void find_hits_rec(int16_t padre, const char *patron, fs_find_hit_t *out,
 }
 
 int fs_buscar_resultados(const char *patron, fs_find_hit_t *out, int max_out) {
+    SECCION_CRITICA;
     if (!patron || !patron[0] || max_out <= 0) return 0;
     int cnt = 0;
     find_hits_rec(-1, patron, out, &cnt, max_out);
@@ -3008,6 +3054,7 @@ int fs_tiene_prefs_guardadas(void) {
 }
 
 void fs_obtener_prefs(uint8_t *kbd, int8_t *tz, uint8_t *tema) {
+    SECCION_CRITICA;
     if (kbd) *kbd = pref_kbd_mem;
     if (tz) *tz = pref_tz_mem;
     if (tema) *tema = pref_tema_mem;
@@ -3015,6 +3062,7 @@ void fs_obtener_prefs(uint8_t *kbd, int8_t *tz, uint8_t *tema) {
 
 /* Mejora 13: ¿el usuario número idx (0..7) ya vio el tutorial? */
 int fs_tutorial_visto(int idx) {
+    SECCION_CRITICA;
     if (idx < 0 || idx > 7) return 1;
     return (tutorial_mask_mem >> idx) & 1u;
 }
@@ -3022,6 +3070,7 @@ int fs_tutorial_visto(int idx) {
 /* Enciende su bit y, si hay disco, escribe el superbloque al instante
  * (igual que las preferencias: no toca los archivos). */
 void fs_marcar_tutorial_visto(int idx) {
+    SECCION_CRITICA;
     if (idx < 0 || idx > 7) return;
     tutorial_mask_mem |= (uint8_t)(1u << idx);
     if (fs_disco_st == 0 && !fs_migrado_v1 && !fs_es_v2) {
@@ -3031,6 +3080,7 @@ void fs_marcar_tutorial_visto(int idx) {
 }
 
 int fs_guardar_prefs(uint8_t kbd, int8_t tz, uint8_t tema) {
+    SECCION_CRITICA;
     pref_kbd_mem  = (kbd <= 2) ? kbd : 0;
     pref_tz_mem   = (tz >= -12 && tz <= 12) ? tz : 0;
     pref_tema_mem = (tema <= 2) ? tema : 0;
@@ -3046,6 +3096,7 @@ int fs_guardar_prefs(uint8_t kbd, int8_t tz, uint8_t tema) {
 }
 
 int fs_leer_raiz_archivo(const char *nombre, char *out, int max_len) {
+    SECCION_CRITICA;
     int i = buscar(nombre, -1);
     if (i == -1 || nodos[i].tipo != NODO_ARCH) return -1;
     if (!(nodos[i].permisos & PERM_R)) return -2;
@@ -3053,6 +3104,7 @@ int fs_leer_raiz_archivo(const char *nombre, char *out, int max_len) {
 }
 
 int fs_guardar_raiz_archivo(const char *nombre, const char *contenido, const char **err_out) {
+    SECCION_CRITICA;
     if (rol_actual == ROL_INVITADO) {
         audit_registrar(LOG_ALERT, kernel_usuario_corto(), "DENEGADO", "Invitado intento guardar app");
         if (err_out) *err_out = "Modo Invitado: solo tienes permiso de lectura";
@@ -3096,6 +3148,7 @@ int fs_guardar_raiz_archivo(const char *nombre, const char *contenido, const cha
 /* Busca una ruta absoluta. La raíz se devuelve como id -1 y tipo NODO_DIR.
  * Devuelve 0 si existe, -1 si no existe. Ignora "/" repetidas. */
 int fs_buscar_ruta(const char *ruta, int16_t *id_out, uint8_t *tipo_out) {
+    SECCION_CRITICA;
     int16_t actual = -1;                 /* empezamos en la raíz */
     uint8_t tipo = NODO_DIR;
     char parte[MAX_NOMBRE];
@@ -3126,6 +3179,7 @@ int fs_buscar_ruta(const char *ruta, int16_t *id_out, uint8_t *tipo_out) {
 
 /* Datos de un archivo (solo lectura). Devuelve NULL si el id no es archivo. */
 int fs_info_nodo(int16_t id, uint32_t *tam, uint16_t *permisos) {
+    SECCION_CRITICA;
     if (id < 0 || id >= MAX_NODOS || nodos[id].tipo != NODO_ARCH) return -1;
     if (tam) *tam = nodos[id].tam;
     if (permisos) *permisos = nodos[id].permisos;
@@ -3135,6 +3189,7 @@ int fs_info_nodo(int16_t id, uint32_t *tam, uint16_t *permisos) {
 /* Mejora 6: el servidor web lee los archivos por partes (pueden ser de
  * hasta 32 KB y no caben enteros en sus búferes). */
 int fs_leer_nodo(int16_t id, uint32_t desde, char *out, int max) {
+    SECCION_CRITICA;
     if (id < 0 || id >= MAX_NODOS || nodos[id].tipo != NODO_ARCH) return -1;
     return leer_contenido(id, desde, out, max);
 }
@@ -3143,6 +3198,7 @@ int fs_leer_nodo(int16_t id, uint32_t desde, char *out, int max) {
  * Sin archivo: mapa de la FAT (qué bloques están libres y usados).
  * Con archivo: su cadena de bloques, como en la clase: 5 -> 8 -> 9 -> FIN */
 void fs_cmd_bloques(const char *nombre) {
+    SECCION_CRITICA;
     while (*nombre == ' ') nombre++;
     int libres = fs_bloques_libres();
     if (!*nombre) {
@@ -3212,6 +3268,7 @@ void fs_cmd_bloques(const char *nombre) {
 
 /* Hijos de una carpeta (padre = -1 es la raíz): primero carpetas, luego archivos */
 int fs_listar_hijos(int16_t padre, fs_item_t *out, int max_out) {
+    SECCION_CRITICA;
     int n = 0;
     for (int fase = 0; fase < 2; fase++) {
         uint8_t tipo_busc = (fase == 0) ? NODO_DIR : NODO_ARCH;
@@ -3231,6 +3288,7 @@ int fs_listar_hijos(int16_t padre, fs_item_t *out, int max_out) {
 
 /* Ruta completa de un nodo ("/web/Prueba.html") */
 void fs_ruta_de_nodo(int16_t id, char *out, int max_len) {
+    SECCION_CRITICA;
     if (!out || max_len < 2) return;
     if (id < 0) { out[0] = '/'; out[1] = '\0'; return; }
     int pos = 0;
@@ -3241,6 +3299,7 @@ void fs_ruta_de_nodo(int16_t id, char *out, int max_len) {
 /* Busca en TODO el disco los archivos que terminan en "ext" (por ejemplo
  * ".html"), sin importar mayúsculas. Guarda sus ids y devuelve cuántos hay. */
 int fs_archivos_con_extension(const char *ext, int16_t *ids, int max_out) {
+    SECCION_CRITICA;
     int le = slen(ext), n = 0;
     for (int i = 0; i < MAX_NODOS && n < max_out; i++) {
         if (nodos[i].tipo != NODO_ARCH) continue;
@@ -3260,6 +3319,7 @@ int fs_archivos_con_extension(const char *ext, int16_t *ids, int max_out) {
 
 /* Carpeta que contiene a un nodo (-1 = raíz) */
 int16_t fs_padre_de_nodo(int16_t id) {
+    SECCION_CRITICA;
     if (id < 0 || id >= MAX_NODOS || nodos[id].tipo == NODO_LIBRE) return -1;
     return nodos[id].padre;
 }
@@ -3274,6 +3334,7 @@ int16_t fs_dir_actual_id(void) { return dir_actual; }
 
 /* Devuelve el id de la carpeta /<nombre> (la crea si crear = 1), o -1. */
 int16_t fs_dir_raiz(const char *nombre, int crear, const char **err_out) {
+    SECCION_CRITICA;
     int i = buscar(nombre, -1);
     if (i != -1) {
         if (nodos[i].tipo != NODO_DIR) {
@@ -3303,6 +3364,7 @@ int16_t fs_dir_raiz(const char *nombre, int crear, const char **err_out) {
 
 /* Lee el archivo 'nombre' de la carpeta 'dir'. Devuelve bytes o -1. */
 int fs_leer_en_dir(int16_t dir, const char *nombre, char *out, int max_len) {
+    SECCION_CRITICA;
     int i = buscar(nombre, dir);
     if (i == -1 || nodos[i].tipo != NODO_ARCH) return -1;
     if (!(nodos[i].permisos & PERM_R)) return -2;
@@ -3311,6 +3373,7 @@ int fs_leer_en_dir(int16_t dir, const char *nombre, char *out, int max_len) {
 
 /* Crea o reemplaza el archivo 'nombre' en la carpeta 'dir' de una sola vez */
 int fs_guardar_en_dir(int16_t dir, const char *nombre, const char *texto, const char **err_out) {
+    SECCION_CRITICA;
     if (rol_actual == ROL_INVITADO) {
         if (err_out) *err_out = "Modo Invitado: solo tienes permiso de lectura";
         return -1;
@@ -3350,6 +3413,7 @@ int fs_guardar_en_dir(int16_t dir, const char *nombre, const char *texto, const 
 
 /* Borra el archivo 'nombre' de la carpeta 'dir' (solo Administrador) */
 int fs_borrar_en_dir(int16_t dir, const char *nombre, const char **err_out) {
+    SECCION_CRITICA;
     if (rol_actual != ROL_ADMIN) {
         if (err_out) *err_out = "Solo el Administrador puede borrar tablas";
         return -1;

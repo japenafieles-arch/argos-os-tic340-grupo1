@@ -32,11 +32,12 @@
  * su pantalla abierta. Con la tecla F (o "servidor fondo") queda como un
  * PROCESO EN SEGUNDO PLANO (como nginx o un "demonio" de Linux): aparece en
  * "ps" con su PID y su estado, y atiende al navegador mientras el usuario
- * sigue usando ArgosOS. ArgosOS tiene una sola CPU y no reparte el tiempo
- * con el reloj, así que se usa multitarea COOPERATIVA (planificación no
- * apropiativa, Clase 14): cada vez que el
- * programa de primer plano espera (una tecla, un tic), reloj_hlt() le da un
- * turno al servidor antes de dormir la CPU. Ver tarea_fondo().
+ * sigue usando ArgosOS.
+ *
+ * Mejora 17: ese proceso ya no depende de que el programa en pantalla
+ * espere. Tiene su propia pila y el reloj le da la CPU por turnos (Round
+ * Robin, Clase 14), aunque otro proceso esté calculando sin parar. Ver
+ * proceso_servidor() y multitarea.c.
  *
  * Mejora 16 (Clases 11 y 12): ahora también RECIBE archivos. En la página
  * http://localhost:47880/subir hay un botón "Subir archivo"; el navegador
@@ -51,6 +52,7 @@
 #include "teclado.h"
 #include "audit.h"
 #include "proc.h"
+#include "multitarea.h"
 #include "basedatos.h"
 #include "recordatorio.h"
 
@@ -135,9 +137,8 @@ typedef struct {
 } conexion_t;
 
 static conexion_t conex[MAX_CONEX];
-static int        servidor_activo = 0;
+static volatile int servidor_activo = 0;
 /* Mejora 8: proceso en segundo plano */
-static int        en_servidor = 0;      /* 1 = el código del servidor ya está corriendo */
 static int        slot_pcb = -1;        /* su lugar en la tabla de procesos (ps) */
 static uint32_t   turnos_con_trabajo = 0;
 static uint32_t   pid_servidor = 0;
@@ -1400,6 +1401,7 @@ static void barra_abajo(const char *texto, int aviso) {
 }
 
 static void dibujar(const char *aviso) {
+    SECCION_CRITICA;      /* que el registro no cambie mientras se dibuja */
     char linea[96], num[12];
     kvga_barra_titulo("ARGOS - SERVIDOR WEB (Módulo 11)");
     kvga_limpiar_area(1, 23, kcol_fondo());
@@ -1513,27 +1515,25 @@ static const char *editar_por_ruta(const char *ruta) {
  *  Mejora 8: el servidor como proceso en segundo plano
  * ====================================================================== */
 
-/* El turno del servidor. Lo llama reloj_hlt() cada vez que la CPU va a
- * quedar ociosa (como mucho 100 veces por segundo). Es corto: revisa la
- * tarjeta de red, responde lo que haya y devuelve el control. */
-static void tarea_fondo(void) {
-    if (!servidor_activo || en_servidor || net_ocupada()) return;
-    en_servidor = 1;
+/* Un turno del servidor: revisa la tarjeta de red y responde lo que haya */
+static void atender(void) {
+    SECCION_CRITICA;                  /* red y archivos: uno a la vez */
+    if (!servidor_activo || net_ocupada()) return;
     uint32_t paquetes = net_paquetes_recibidos();
-    uint32_t t0 = reloj_ticks();
     net_procesar_paquetes();          /* llegan segmentos -> servidor_web_rx() */
     servidor_tick();                  /* reenvíos y limpieza */
-    if (slot_pcb >= 0 && (net_paquetes_recibidos() != paquetes || conexiones_abiertas() > 0)) {
-        /* Hubo trabajo. Como en la Clase 13: llegó el dato (paquete) ->
-         * Bloqueado -> Listo -> Ejecución, y al terminar el turno vuelve a
-         * Bloqueado (esperando el siguiente paquete). Se anota en su PCB. */
-        proc_fondo_estado(slot_pcb, PROC_LISTO);
-        proc_fondo_estado(slot_pcb, PROC_EJEC);
-        proc_fondo_sumar_tics(slot_pcb, (reloj_ticks() - t0) + 1u);
-        proc_fondo_estado(slot_pcb, PROC_BLOQ);
-        turnos_con_trabajo++;
+    if (net_paquetes_recibidos() != paquetes || conexiones_abiertas() > 0) turnos_con_trabajo++;
+}
+
+/* Mejora 17: el proceso "servidor_web". Como en la Clase 13: atiende, se
+ * bloquea esperando el siguiente tic y vuelve a la cola de listos. Termina
+ * cuando apagar() pone servidor_activo en 0. */
+static uint8_t pila_servidor[16384] __attribute__((aligned(16)));
+static void proceso_servidor(void) {
+    while (servidor_activo) {
+        atender();
+        multitarea_dormir(1);
     }
-    en_servidor = 0;
 }
 
 /* Enciende el servidor (sin pantalla). 0 = listo, -1 = no hay red. */
@@ -1544,29 +1544,26 @@ static int encender(void) {
     servidor_activo = 1;
     turnos_con_trabajo = 0;
     cambios = 1;
-    slot_pcb = proc_fondo_crear("servidor_web");
-    if (slot_pcb >= 0) {
-        proc_fondo_estado(slot_pcb, PROC_BLOQ);      /* NUEVO -> BLOQUEADO (espera paquetes) */
-        pcb_t lista[MAX_PROCS];
-        int n = proc_obtener_snapshot(lista, MAX_PROCS);
-        for (int i = 0; i < n; i++)
-            if (w_igual(lista[i].nombre, "servidor_web")) pid_servidor = lista[i].pid;
-    }
-    reloj_agregar_tarea_ociosa(tarea_fondo);
+    slot_pcb = multitarea_crear("servidor_web", proceso_servidor, pila_servidor, sizeof(pila_servidor));
+    if (slot_pcb < 0) { servidor_activo = 0; return -1; }
+    pid_servidor = proc_pid_slot(slot_pcb);
     audit_registrar(LOG_INFO, kernel_usuario_corto(), "WEB", "Servidor web encendido (puerto 80)");
     return 0;
 }
 
 static void apagar(void) {
     if (!servidor_activo) return;
-    reloj_quitar_tarea_ociosa(tarea_fondo);   /* Mejora 9: hay varias tareas */
+    SECCION_CRITICA;
     for (int i = 0; i < MAX_CONEX; i++) {
         if (conex[i].estado != C_LIBRE)
             net_tcp_enviar(conex[i].ip, SERVIDOR_WEB_PUERTO, conex[i].puerto, conex[i].snd_nxt, 0, TCP_RST, 0, 0, 0, 0);
         conex[i].estado = C_LIBRE;
     }
     servidor_activo = 0;
-    if (slot_pcb >= 0) proc_fondo_liberar(slot_pcb);
+    /* Esperar a que el proceso vea la orden y termine; luego limpiar su PCB
+     * (es lo que hace waitpid() en Linux con un proceso zombi, Clase 13). */
+    while (proc_estado_slot(slot_pcb) != PROC_TERM) reloj_hlt();
+    proc_fondo_liberar(slot_pcb);
     slot_pcb = -1;
     audit_registrar(LOG_INFO, kernel_usuario_corto(), "WEB", "Servidor web apagado");
 }
@@ -1599,11 +1596,7 @@ static void ejecutar_servidor(void) {
     uint32_t ult_dibujo = 0;
     int seguir_en_fondo = 0;
     while (1) {
-        en_servidor = 1;
-        net_procesar_paquetes();     /* llegan segmentos -> servidor_web_rx() */
-        servidor_tick();             /* reenvíos y limpieza */
-        en_servidor = 0;
-
+        /* Mejora 17: aquí solo se dibuja; atender es trabajo del proceso */
         if (cambios && reloj_ticks() - ult_dibujo >= 10) {   /* máx. 10 dibujos por segundo */
             dibujar(aviso);
             aviso = 0;

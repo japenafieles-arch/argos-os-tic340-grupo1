@@ -5,6 +5,7 @@
  *  - Acceso exclusivo para el Administrador Argos (intentos no autorizados quedan registrados)
  */
 #include "audit.h"
+#include "multitarea.h"
 #include "reloj.h"
 #include "fs.h"
 
@@ -54,6 +55,7 @@ void audit_init(void) {
 }
 
 void audit_registrar(uint8_t nivel, const char *usuario, const char *evento, const char *detalle) {
+    SECCION_CRITICA;
     int slot = log_head;
     log_head = (log_head + 1) % MAX_LOG;
     if (log_count < MAX_LOG) log_count++;
@@ -86,6 +88,7 @@ static uint8_t color_nivel(uint8_t niv) {
 }
 
 void audit_cmd_log(const char *args, int rol_actual) {
+    SECCION_CRITICA;
     if (rol_actual != ROL_ADMIN) {
         audit_registrar(LOG_ALERT, kernel_usuario_corto(), "DENEGADO", "Intento de leer auditoria (log)");
         kset_color(0x0C);

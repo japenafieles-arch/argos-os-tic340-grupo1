@@ -13,6 +13,7 @@
 #include <stdint.h>
 #include "monitor.h"
 #include "proc.h"
+#include "multitarea.h"
 #include "mem.h"
 #include "fs.h"
 #include "net.h"
@@ -179,6 +180,14 @@ static void m_info_amigable(const pcb_t *p, const char **nom, const char **tipo,
         *nom  = "Tarea de prueba C";
         *tipo = "Multitarea    ";
         *desc = "Proceso de demostración que alterna turnos reales de procesador.";
+    } else if (m_igual(p->nombre, "servidor_web")) {
+        *nom  = "Servidor web";
+        *tipo = "Segundo plano ";
+        *desc = "Entrega tus páginas al navegador de Windows mientras usas ARGOS.";
+    } else if (m_igual(p->nombre, "descargas")) {
+        *nom  = "Cola de descargas";
+        *tipo = "Segundo plano ";
+        *desc = "Baja páginas y PDF a la carpeta Descargas mientras usas ARGOS.";
     } else {
         *nom  = p->nombre;
         *tipo = "Proceso       ";
@@ -448,7 +457,7 @@ static void dibujar_facil_programas(int n_procs, int sel, const char *aviso) {
 
     kvga_texto_en(3, 23, kcol_acento(), "1/2: Pestañas | Arr/Abj: Elegir | T: Probar CPU | TAB: Técnico | ESC: Salir");
     if (aviso[0]) m_barra_inf(aviso, 1);
-    else m_barra_inf("Programas y servicios en ejecución | Pulsa 1 para ver las gráficas", 0);
+    else m_barra_inf("Programas y servicios en ejecución | 1: Gráficas | M: Multitarea en vivo", 0);
     kset_cursor(3, n_procs > 0 ? (6 + sel) : 6);
 }
 
@@ -617,7 +626,7 @@ static void dibujar_tecnico(int n_procs, int sel, const char *aviso) {
         kvga_texto_en(63, y, is_sel ? kcol_sel() : kcol_dato(), p->nombre);
     }
 
-    kvga_texto_en(3, 23, kcol_acento(), "D: proc demo | T: Test CPU | G: Save ATA | R: Refrescar | TAB: Vista Fácil");
+    kvga_texto_en(3, 23, kcol_acento(), "M: Multitarea | D: proc demo | T: Test CPU | G: Save ATA | TAB: Vista Fácil");
     if (aviso[0]) m_barra_inf(aviso, 1);
     else m_barra_inf("Monitor Técnico en vivo (0.5 s IRQ0) | TAB: Modo Windows | ESC/Q: Salir", 0);
     kset_cursor(3, n_procs > 0 ? (12 + sel) : 12);
@@ -702,6 +711,9 @@ static void monitor_bucle(int modo_tecnico_ini) {
                 m_scpy(aviso, "¡Todos tus archivos quedaron guardados en el disco!", sizeof(aviso));
             else
                 m_scpy(aviso, err ? err : "No se pudo guardar en el disco.", sizeof(aviso));
+            redibujar = 1;
+        } else if (k == 'm' || k == 'M') {
+            multitarea_pantalla();               /* Mejora 17 */
             redibujar = 1;
         } else if (modo_tec && (k == 'd' || k == 'D')) {
             proc_cmd_demo();
