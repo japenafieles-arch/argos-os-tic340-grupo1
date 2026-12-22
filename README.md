@@ -15,6 +15,7 @@ ArgosOS/
 │   ├── kernel.c      Arranque, usuarios y shell de comandos
 │   ├── ui.c          Menú Fácil (cuadrícula de íconos) y explorador de archivos
 │   ├── fs.c          Sistema de archivos TIC340FS
+│   ├── deshacer.c    Deshacer y rehacer del editor (Mejora 15)
 │   ├── tuberia.c     Tubería | de la consola (Mejora 5)
 │   ├── recordatorio.c Recordatorios en segundo plano (Mejora 4)
 │   ├── ata.c         Driver de disco ATA
@@ -143,6 +144,8 @@ pasarela, y dice qué hacer. La pasarela elegida se guarda en `pasarela.cfg`
   `servidor detener` lo apaga.
 - En Windows: `http://localhost:47880/Prueba.html` (lista de archivos:
   `http://localhost:47880/`). Tecla E: editar, luego F5 en el navegador.
+- **Subir archivos de Windows a ArgosOS:** `http://localhost:47880/subir`
+  (Mejora 16, archivos de texto).
 - Cada archivo puede tener hasta 32 KB (Mejora 6).
 - Explicación completa con el código: [SERVIDOR_WEB.md](SERVIDOR_WEB.md).
 
@@ -161,6 +164,12 @@ comentarios "Mejora N" para ubicarla.
 | 6. Archivos de hasta 32 KB con bloques encadenados (FAT) | 12 (archivos: FAT vs inodo) | fs.c, fs.h, servidor_web.c, tuberia.c | `ayuda \| agregar a.txt` (varias veces), `stat a.txt`, `bloques a.txt` |
 | 7. Mini base de datos (tablas, `crear`, `insertar`, `buscar`...) | 19 (SGBD, tablas, SQL) | basedatos.c, fs.c, apps.c, kernel.c | `bd ejemplo`, `bd buscar notas nota>7 ordenar nota desc`; Modo Fácil: Aplicaciones → 5 |
 | 8. Servidor web en segundo plano (proceso de fondo) | 13 (procesos, estados, PCB) | servidor_web.c, reloj.c, net.c, proc.c, ui.c | `servidor fondo`, `ps`, `servidor estado`, `servidor detener`; en la pantalla del servidor, tecla F |
+| 14. 512 archivos y carpetas (antes 128) | 12 (superbloque, nodos), 9 (páginas) | fs.c, fs.h, mem.c, linker.ld | `df`, `mem` |
+| 15. Deshacer, buscar y reemplazar en el editor | 5 (pila) | deshacer.c, fs.c, teclado.c | `edit carta.txt` y Ctrl+Z, Ctrl+Y, Ctrl+F, F3, Ctrl+R |
+| 16. Subir archivos desde Windows | 11 (E/S), 12 (archivos) | servidor_web.c, recordatorio.c | `servidor fondo` y abrir `http://localhost:47880/subir` |
+
+Las mejoras 9 a 13 están en [MEJORAS_9_13.md](MEJORAS_9_13.md) y las 14 a 16
+en [MEJORAS_14_16.md](MEJORAS_14_16.md).
 
 Las mejoras 6, 7 y 8 (archivos de 32 KB, base de datos y servidor en segundo
 plano) se explican con su código en [MEJORAS_FINALES.md](MEJORAS_FINALES.md);

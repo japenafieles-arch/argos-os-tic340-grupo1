@@ -46,6 +46,13 @@ Ver en Windows las páginas web guardadas en ArgosOS (Módulo 11)
 5. Las tablas de la Base de Datos (Aplicaciones -> 5) también se ven en
    el navegador, por ejemplo:  http://localhost:47880/bd/notas.tabla
 
+Pasar archivos de Windows a ArgosOS (Mejora 16)
+-----------------------------------------------
+Con el servidor web encendido, abre en Windows:
+      http://localhost:47880/subir
+y pulsa "Subir archivo" (o arrastra los archivos a la página). Solo
+archivos de texto (.txt, .html, .css, .js, .csv...) de hasta 32 KB.
+
 El instalador ya prepara la máquina "ArgosOS". Si usas otra máquina tuya
 (por ejemplo "Proyecto SO"), haz doble clic en  Activar_servidor_web.bat
 o, en PowerShell (cambia el nombre de la máquina, apagada):

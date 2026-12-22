@@ -137,7 +137,7 @@ _Static_assert((sizeof(uint16_t) * (NODOS_BASE + FS_NUM_BLOQUES) + 511u) / 512u 
  * crecer en su lugar: mover la FAT y los bloques dejaría ilegibles los
  * discos que ya existen. La solución es una SEGUNDA tabla al final:
  *
- *  LBA 1     2..1037         1040..1047  1048..2071   2080..2087   2088..5543
+ *  LBA 1     2..1036         1040..1044  1048..2071   2080..2082   2088..5543
  *  +-------+---------------+-----------+------------+------------+-----------------+
  *  | super | nodos 0..127  |    FAT    |  bloques   | cabecera   | nodos 128..511  |
  *  +-------+---------------+-----------+------------+------------+-----------------+
