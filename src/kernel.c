@@ -621,7 +621,7 @@ void krender_editor_doc(const char *nombre, const char *buf, int len, int cur,
         vga_texto_en(1, 24, 0x1E, estado_msg);
         vga_texto_en(53, 24, 0x17, "| ESC: Salir");
     } else {
-        vga_texto_en(1, 24, 0x1F, "^C Copiar | ^X Cortar | ^V Pegar | ^A Todo | Shift+Flechas | ESC Salir");
+        vga_texto_en(1, 24, 0x1F, "^Z Deshacer | ^Y Rehacer | ^F Buscar | ^R Reemplazar | ^C ^X ^V | ESC Salir");
     }
 
     /* 5) Ubicar cursor fisico */
@@ -1580,7 +1580,7 @@ static void mostrar_ayuda(void) {
     ayuda_linea("mkdir / cd / pwd", "Crea carpetas, navega rutas o muestra ruta actual");
     ayuda_linea("ls [ruta] / tree", "Lista archivos y árbol de directorios con permisos");
     ayuda_linea("touch / write / cat", "Crea archivo, escribe texto o muestra su contenido");
-    ayuda_linea("edit <archivo>", "Editor con contador de bytes y aviso de guardado");
+    ayuda_linea("edit <archivo>", "Editor: ^Z deshace, ^F busca, ^R reemplaza");
     ayuda_linea("cp / mv <or> <dst>", "Copia archivos (cp) o renombra/mueve (mv)");
     ayuda_linea("find/stat/df/bloques", "Busca, ficha de inodo, espacio y cadena FAT");
     ayuda_linea("chmod <modo> <nom>", "Cambia permisos (solo Administrador)");

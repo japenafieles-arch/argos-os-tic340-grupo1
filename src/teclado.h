@@ -29,6 +29,11 @@
 #define KEY_CTRL_V   0x122
 #define KEY_CTRL_X   0x123
 #define KEY_CTRL_L   0x124
+#define KEY_CTRL_Z   0x125   /* Mejora 15: editor */
+#define KEY_CTRL_Y   0x126
+#define KEY_CTRL_F   0x127
+#define KEY_CTRL_R   0x128
+#define KEY_F3       0x129
 
 #define KBD_LATAM    0
 #define KBD_ES       1

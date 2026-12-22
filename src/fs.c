@@ -3,6 +3,7 @@
 #include "teclado.h"
 #include "audit.h"
 #include "reloj.h"
+#include "deshacer.h"
 
 #define FS_VERSION_V2    2
 #define FS_VERSION_V3    3   /* Mejora 6: + FAT y bloques encadenados */
@@ -338,6 +339,8 @@ extern void kclear(void);
 extern void krender_editor_doc(const char *nombre, const char *buf, int len, int cur,
                                int sel_a, int sel_b, int max_bytes, int modificado,
                                int *scroll_row, const char *estado_msg);
+extern void kvga_texto_en(int x, int y, uint8_t color, const char *s);
+extern void kset_cursor(int x, int y);
 extern int kconfirmar_guardar(const char *nombre);
 extern const char *kernel_usuario_corto(void);
 
@@ -1076,16 +1079,151 @@ static void edit_sel_rango(int cur, int sel_ini, int *sa, int *sb) {
     }
 }
 
-static int edit_borrar_sel(char *buf, int *len, int *cur, int *sel_ini) {
+/* =====================================================================
+ * Mejora 15: deshacer, buscar y reemplazar en el editor
+ * Los cambios del texto pasan por des_cambiar() (deshacer.c), que los
+ * anota en una pila para poder volver atrás con Ctrl+Z.
+ * ===================================================================== */
+typedef struct {
+    const char *nombre;
+    int len, cur;         /* tamaño del texto y posición del cursor */
+    int sel_ini;          /* inicio de la selección (-1 = no hay) */
+    int scroll_row;
+} editor_t;
+
+static char edit_trabajo[MAX_ARCHIVO];     /* para pegar y para "reemplazar todas" */
+static char edit_patron[41] = "";          /* última búsqueda (la repite F3) */
+static char edit_nuevo[41]  = "";          /* último texto de reemplazo */
+
+/* Cambia la selección (o nada, si no hay) por 'n' bytes de 'txt' */
+static int edit_poner(editor_t *e, const char *txt, int n, int tipo) {
     int sa = 0, sb = 0;
-    edit_sel_rango(*cur, *sel_ini, &sa, &sb);
-    if (sb <= sa) return 0;
-    int dif = sb - sa;
-    for (int i = sb; i <= *len; i++) buf[i - dif] = buf[i];
-    *len -= dif;
-    *cur = sa;
-    *sel_ini = -1;
-    return 1;
+    edit_sel_rango(e->cur, e->sel_ini, &sa, &sb);
+    int pos = (sb > sa) ? sa : e->cur;
+    if (des_cambiar(edit_buf, &e->len, MAX_ARCHIVO - 1, pos, sb - sa, txt, n, tipo) != 0) return -1;
+    e->cur = pos + n;
+    e->sel_ini = -1;
+    return 0;
+}
+
+/* Posición de 'patron' desde 'desde' (sin distinguir mayúsculas), o -1 */
+static int edit_buscar(const editor_t *e, const char *patron, int desde) {
+    int lp = slen(patron);
+    for (int i = desde; lp > 0 && i + lp <= e->len; i++) {
+        int j = 0;
+        while (j < lp && a_minuscula(edit_buf[i + j]) == a_minuscula(patron[j])) j++;
+        if (j == lp) return i;
+    }
+    return -1;
+}
+
+static void edit_barra(const char *texto) {
+    char v[81];
+    for (int i = 0; i < 80; i++) v[i] = ' ';
+    v[80] = '\0';
+    kvga_texto_en(0, 24, 0x1E, v);
+    kvga_texto_en(1, 24, 0x1E, texto);
+}
+
+/* Pide un texto en la barra de abajo. 1 = Enter, 0 = ESC */
+static int edit_pedir(const char *pregunta, const char *ayuda, char *out, int max) {
+    int n = slen(out), x = slen(pregunta) + 1;
+    while (1) {
+        edit_barra(pregunta);
+        kvga_texto_en(x, 24, 0x1F, out);
+        kvga_texto_en(80 - slen(ayuda), 24, 0x17, ayuda);
+        kset_cursor(x + n, 24);
+        int k = teclado_getkey();
+        if (k == KEY_ESC) return 0;
+        if (k == KEY_ENTER) return 1;
+        if (k == KEY_BS) { if (n > 0) out[--n] = '\0'; }
+        else if (k >= 32 && k < 0x100 && n < max - 1) { out[n++] = (char)k; out[n] = '\0'; }
+    }
+}
+
+/* Si hay algo seleccionado en una sola línea, se propone como búsqueda */
+static void edit_patron_de_seleccion(const editor_t *e) {
+    int sa = 0, sb = 0;
+    edit_sel_rango(e->cur, e->sel_ini, &sa, &sb);
+    if (sb <= sa || sb - sa >= (int)sizeof(edit_patron)) return;
+    for (int i = sa; i < sb; i++) if (edit_buf[i] == '\n') return;
+    for (int i = sa; i < sb; i++) edit_patron[i - sa] = edit_buf[i];
+    edit_patron[sb - sa] = '\0';
+}
+
+/* Selecciona la siguiente coincidencia; al llegar al final sigue desde arriba */
+static const char *edit_ir_a_siguiente(editor_t *e) {
+    if (!edit_patron[0]) return "Primero busca algo con Ctrl+F";
+    const char *aviso = "Encontrado. F3: siguiente";
+    int p = edit_buscar(e, edit_patron, e->cur);
+    if (p < 0) { p = edit_buscar(e, edit_patron, 0); aviso = "Encontrado (volvió a empezar desde arriba)"; }
+    if (p < 0) { e->sel_ini = -1; return "No se encontró ese texto"; }
+    e->sel_ini = p;
+    e->cur = p + slen(edit_patron);
+    return aviso;
+}
+
+/* Cambia todas las coincidencias desde 'desde'. Se arma el tramo completo
+ * aparte y se aplica como UN solo cambio: así un Ctrl+Z las deshace todas.
+ * Devuelve cuántas cambió, o -1 si el resultado no cabe en 32 KB. */
+static int edit_reemplazar_todas(editor_t *e, int desde) {
+    int lp = slen(edit_patron), ln = slen(edit_nuevo);
+    int ini = edit_buscar(e, edit_patron, desde), fin = ini, cuantas = 0, o = 0;
+    for (int p = ini; p >= 0; p = edit_buscar(e, edit_patron, fin)) {
+        if (o + (p - fin) + ln > MAX_ARCHIVO - 1) return -1;
+        while (fin < p) edit_trabajo[o++] = edit_buf[fin++];      /* lo que hay entre dos */
+        for (int k = 0; k < ln; k++) edit_trabajo[o++] = edit_nuevo[k];
+        fin = p + lp;
+        cuantas++;
+    }
+    if (cuantas == 0) return 0;
+    if (des_cambiar(edit_buf, &e->len, MAX_ARCHIVO - 1, ini, fin - ini, edit_trabajo, o, DES_OTRO) != 0) return -1;
+    e->cur = ini + o;
+    return cuantas;
+}
+
+/* Ctrl+R: recorre el documento y pregunta en cada coincidencia */
+static const char *edit_reemplazar(editor_t *e) {
+    static char aviso[52];
+    edit_patron_de_seleccion(e);
+    if (!edit_pedir("Buscar: ", "Enter: seguir | ESC: cancelar", edit_patron, sizeof(edit_patron)) || !edit_patron[0]) return "";
+    if (edit_buscar(e, edit_patron, 0) < 0) return "No se encontró ese texto";
+    if (!edit_pedir("Cambiar por: ", "(vacío = quitarlo) Enter", edit_nuevo, sizeof(edit_nuevo))) return "";
+    int lp = slen(edit_patron), ln = slen(edit_nuevo);
+    int cambiadas = 0, desde = 0;
+    while (1) {
+        int p = edit_buscar(e, edit_patron, desde);
+        if (p < 0) break;
+        e->sel_ini = p;
+        e->cur = p + lp;
+        krender_editor_doc(e->nombre, edit_buf, e->len, e->cur, p, p + lp, MAX_ARCHIVO - 1, 1, &e->scroll_row, "");
+        edit_barra("¿Cambiar esta?  S: Sí  |  N: No  |  T: Todas las que faltan  |  ESC: Terminar");
+        kset_cursor(16, 24);
+        int k = teclado_getkey();
+        if (k == KEY_ESC) break;
+        if (k == 't' || k == 'T') {
+            int n = edit_reemplazar_todas(e, p);
+            e->sel_ini = -1;
+            if (n < 0) return "No cabe: el archivo pasaría de 32 KB";
+            cambiadas += n;
+            break;
+        }
+        if (k == 's' || k == 'S' || k == KEY_ENTER) {
+            if (edit_poner(e, edit_nuevo, ln, DES_OTRO) != 0) return "No cabe: el archivo pasaría de 32 KB";
+            cambiadas++;
+            desde = p + ln;
+        } else if (k == 'n' || k == 'N') {
+            desde = p + lp;
+        }                                               /* otra tecla: vuelve a preguntar */
+    }
+    e->sel_ini = -1;
+    if (cambiadas == 0) return "No se cambió nada";
+    int o = 0, d = 1;
+    while (cambiadas / d >= 10) d *= 10;
+    for (; d > 0; d /= 10) aviso[o++] = (char)('0' + (cambiadas / d) % 10);
+    scpy(aviso + o, cambiadas == 1 ? " cambio hecho. Ctrl+Z lo deshace" : " cambios hechos. Ctrl+Z los deshace",
+         (int)sizeof(aviso) - o);
+    return aviso;
 }
 
 int fs_copiar_a_clip(const char *nombre) {
@@ -1134,10 +1272,10 @@ int fs_edit(const char *nombre) {
         return -1;
     }
 
-    int len = leer_todo(i, edit_buf, MAX_ARCHIVO);   /* Mejora 6: hasta 32 KB */
-    int cur = len;
-    int sel_ini = -1;
-    int scroll_row = 0;
+    editor_t e = { nombre, 0, 0, -1, 0 };
+    e.len = leer_todo(i, edit_buf, MAX_ARCHIVO);   /* Mejora 6: hasta 32 KB */
+    e.cur = e.len;
+    des_iniciar();                                 /* Mejora 15: historial vacío */
     int mod = recien_creado;
     const char *aviso = "";
 
@@ -1145,12 +1283,14 @@ int fs_edit(const char *nombre) {
     int sin_cambios = 0;
     while (1) {
         int sa = 0, sb = 0;
-        edit_sel_rango(cur, sel_ini, &sa, &sb);
-        mod = recien_creado || !contenido_igual(i, edit_buf, len);
-        krender_editor_doc(nombre, edit_buf, len, cur, sa, sb, MAX_ARCHIVO - 1, mod, &scroll_row, aviso);
+        edit_sel_rango(e.cur, e.sel_ini, &sa, &sb);
+        mod = recien_creado || !contenido_igual(i, edit_buf, e.len);
+        krender_editor_doc(nombre, edit_buf, e.len, e.cur, sa, sb, MAX_ARCHIVO - 1, mod, &e.scroll_row, aviso);
         aviso = "";
 
         int k = teclado_getkey();
+        int con_shift = (k >= KEY_S_UP && k <= KEY_S_END);
+        if (con_shift && e.sel_ini < 0) e.sel_ini = e.cur;     /* Shift+flecha: empieza a seleccionar */
         if (k == KEY_ESC) {
             if (!mod) {
                 sin_cambios = 1;
@@ -1161,56 +1301,71 @@ int fs_edit(const char *nombre) {
             guardar = decision;
             break;
         } else if (k == KEY_LEFT) {
-            if (sb > sa) { cur = sa; sel_ini = -1; }
-            else { sel_ini = -1; if (cur > 0) cur--; }
+            if (sb > sa) e.cur = sa;
+            else if (e.cur > 0) e.cur--;
+            e.sel_ini = -1;
         } else if (k == KEY_RIGHT) {
-            if (sb > sa) { cur = sb; sel_ini = -1; }
-            else { sel_ini = -1; if (cur < len) cur++; }
+            if (sb > sa) e.cur = sb;
+            else if (e.cur < e.len) e.cur++;
+            e.sel_ini = -1;
         } else if (k == KEY_UP) {
-            sel_ini = -1;
-            cur = edit_subir(edit_buf, cur);
+            e.sel_ini = -1;
+            e.cur = edit_subir(edit_buf, e.cur);
         } else if (k == KEY_DOWN) {
-            sel_ini = -1;
-            cur = edit_bajar(edit_buf, len, cur);
+            e.sel_ini = -1;
+            e.cur = edit_bajar(edit_buf, e.len, e.cur);
         } else if (k == KEY_HOME) {
-            sel_ini = -1;
-            cur = edit_inicio_linea(edit_buf, cur);
+            e.sel_ini = -1;
+            e.cur = edit_inicio_linea(edit_buf, e.cur);
         } else if (k == KEY_END) {
-            sel_ini = -1;
-            cur = edit_fin_linea(edit_buf, len, cur);
+            e.sel_ini = -1;
+            e.cur = edit_fin_linea(edit_buf, e.len, e.cur);
         } else if (k == KEY_PGUP) {
-            sel_ini = -1;
-            for (int r = 0; r < 10; r++) cur = edit_subir(edit_buf, cur);
+            e.sel_ini = -1;
+            for (int r = 0; r < 10; r++) e.cur = edit_subir(edit_buf, e.cur);
         } else if (k == KEY_PGDN) {
-            sel_ini = -1;
-            for (int r = 0; r < 10; r++) cur = edit_bajar(edit_buf, len, cur);
+            e.sel_ini = -1;
+            for (int r = 0; r < 10; r++) e.cur = edit_bajar(edit_buf, e.len, e.cur);
         } else if (k == KEY_S_LEFT) {
-            if (sel_ini < 0) sel_ini = cur;
-            if (cur > 0) cur--;
+            if (e.cur > 0) e.cur--;
         } else if (k == KEY_S_RIGHT) {
-            if (sel_ini < 0) sel_ini = cur;
-            if (cur < len) cur++;
+            if (e.cur < e.len) e.cur++;
         } else if (k == KEY_S_UP) {
-            if (sel_ini < 0) sel_ini = cur;
-            cur = edit_subir(edit_buf, cur);
+            e.cur = edit_subir(edit_buf, e.cur);
         } else if (k == KEY_S_DOWN) {
-            if (sel_ini < 0) sel_ini = cur;
-            cur = edit_bajar(edit_buf, len, cur);
+            e.cur = edit_bajar(edit_buf, e.len, e.cur);
         } else if (k == KEY_S_HOME) {
-            if (sel_ini < 0) sel_ini = cur;
-            cur = edit_inicio_linea(edit_buf, cur);
+            e.cur = edit_inicio_linea(edit_buf, e.cur);
         } else if (k == KEY_S_END) {
-            if (sel_ini < 0) sel_ini = cur;
-            cur = edit_fin_linea(edit_buf, len, cur);
+            e.cur = edit_fin_linea(edit_buf, e.len, e.cur);
+        } else if (k == KEY_CTRL_Z) {                          /* Mejora 15 */
+            e.sel_ini = -1;
+            aviso = des_deshacer(edit_buf, &e.len, &e.cur)
+                    ? (des_pasos() ? "Deshecho. Ctrl+Z: seguir | Ctrl+Y: rehacer"
+                                   : "Deshecho todo. Ctrl+Y: rehacer")
+                    : "No hay nada más que deshacer";
+        } else if (k == KEY_CTRL_Y) {
+            e.sel_ini = -1;
+            aviso = des_rehacer(edit_buf, &e.len, &e.cur) ? "Rehecho" : "No hay nada que rehacer";
+        } else if (k == KEY_CTRL_F) {
+            edit_patron_de_seleccion(&e);
+            if (edit_pedir("Buscar: ", "Enter: buscar | ESC: cancelar", edit_patron, sizeof(edit_patron)) && edit_patron[0]) {
+                if (sb > sa) e.cur = sa;                       /* que no salte la palabra seleccionada */
+                aviso = edit_ir_a_siguiente(&e);
+            }
+        } else if (k == KEY_F3) {
+            aviso = edit_ir_a_siguiente(&e);
+        } else if (k == KEY_CTRL_R) {
+            aviso = edit_reemplazar(&e);
         } else if (k == KEY_CTRL_A) {
-            if (len > 0) { sel_ini = 0; cur = len; aviso = "Todo seleccionado"; }
+            if (e.len > 0) { e.sel_ini = 0; e.cur = e.len; aviso = "Todo seleccionado"; }
         } else if (k == KEY_CTRL_C) {
             if (sb > sa) {
                 clip_copiar(edit_buf + sa, sb - sa);
                 aviso = "Selección copiada al portapapeles";
             } else {
-                int li = edit_inicio_linea(edit_buf, cur);
-                int lf = edit_fin_linea(edit_buf, len, cur);
+                int li = edit_inicio_linea(edit_buf, e.cur);
+                int lf = edit_fin_linea(edit_buf, e.len, e.cur);
                 if (lf > li) {
                     clip_copiar(edit_buf + li, lf - li);
                     aviso = "Línea actual copiada al portapapeles";
@@ -1219,69 +1374,48 @@ int fs_edit(const char *nombre) {
         } else if (k == KEY_CTRL_X) {
             if (sb > sa) {
                 clip_copiar(edit_buf + sa, sb - sa);
-                edit_borrar_sel(edit_buf, &len, &cur, &sel_ini);
+                edit_poner(&e, "", 0, DES_OTRO);
                 aviso = "Selección cortada al portapapeles";
             } else {
-                int li = edit_inicio_linea(edit_buf, cur);
-                int lf = edit_fin_linea(edit_buf, len, cur);
+                int li = edit_inicio_linea(edit_buf, e.cur);
+                int lf = edit_fin_linea(edit_buf, e.len, e.cur);
                 if (lf > li) {
                     clip_copiar(edit_buf + li, lf - li);
-                    int fin_del = (lf < len && edit_buf[lf] == '\n') ? lf + 1 : lf;
-                    int dif = fin_del - li;
-                    for (int m = fin_del; m <= len; m++) edit_buf[m - dif] = edit_buf[m];
-                    len -= dif;
-                    cur = li;
-                    sel_ini = -1;
+                    int fin_del = (lf < e.len && edit_buf[lf] == '\n') ? lf + 1 : lf;
+                    des_cambiar(edit_buf, &e.len, MAX_ARCHIVO - 1, li, fin_del - li, "", 0, DES_OTRO);
+                    e.cur = li;
+                    e.sel_ini = -1;
                     aviso = "Línea cortada al portapapeles";
                 }
             }
         } else if (k == KEY_CTRL_V) {
-            edit_borrar_sel(edit_buf, &len, &cur, &sel_ini);
             const char *cl = clip_obtener();
             int clen = clip_largo();
-            int pegados = 0;
-            for (int m = 0; m < clen && len < MAX_ARCHIVO - 1; m++) {
+            int cabe = MAX_ARCHIVO - 1 - (e.len - (sb - sa));
+            int n = 0;
+            for (int m = 0; m < clen && n < cabe; m++) {
                 uint8_t ch = (uint8_t)cl[m];
-                if (ch == '\r') continue;
                 if (ch < 32 && ch != '\n') continue;
-                for (int j = len; j >= cur; j--) edit_buf[j + 1] = edit_buf[j];
-                edit_buf[cur++] = (char)ch;
-                len++;
-                pegados++;
+                edit_trabajo[n++] = (char)ch;
             }
-            aviso = pegados > 0 ? "Texto pegado desde el portapapeles" : "Portapapeles vacío";
+            if (n > 0) edit_poner(&e, edit_trabajo, n, DES_OTRO);
+            aviso = n > 0 ? "Texto pegado desde el portapapeles" : "Portapapeles vacío";
         } else if (k == KEY_BS) {
-            if (!edit_borrar_sel(edit_buf, &len, &cur, &sel_ini)) {
-                if (cur > 0) {
-                    for (int m = cur; m <= len; m++) edit_buf[m - 1] = edit_buf[m];
-                    cur--;
-                    len--;
-                }
+            if (sb > sa) edit_poner(&e, "", 0, DES_OTRO);
+            else if (e.cur > 0) {
+                e.cur--;
+                des_cambiar(edit_buf, &e.len, MAX_ARCHIVO - 1, e.cur, 1, "", 0, DES_BORRAR);
             }
         } else if (k == KEY_DEL) {
-            if (!edit_borrar_sel(edit_buf, &len, &cur, &sel_ini)) {
-                if (cur < len) {
-                    for (int m = cur + 1; m <= len; m++) edit_buf[m - 1] = edit_buf[m];
-                    len--;
-                }
-            }
+            if (sb > sa) edit_poner(&e, "", 0, DES_OTRO);
+            else if (e.cur < e.len) des_cambiar(edit_buf, &e.len, MAX_ARCHIVO - 1, e.cur, 1, "", 0, DES_BORRAR);
         } else if (k == KEY_TAB) {
-            edit_borrar_sel(edit_buf, &len, &cur, &sel_ini);
-            for (int s = 0; s < 2 && len < MAX_ARCHIVO - 1; s++) {
-                for (int j = len; j >= cur; j--) edit_buf[j + 1] = edit_buf[j];
-                edit_buf[cur++] = ' ';
-                len++;
-            }
+            if (edit_poner(&e, "  ", 2, DES_OTRO) != 0) aviso = "Límite máximo alcanzado (32 KB por archivo)";
         } else if (k == KEY_ENTER || (k >= 32 && k < 0x100)) {
-            edit_borrar_sel(edit_buf, &len, &cur, &sel_ini);
-            if (len < MAX_ARCHIVO - 1) {
-                for (int j = len; j >= cur; j--) edit_buf[j + 1] = edit_buf[j];
-                edit_buf[cur++] = (char)k;
-                len++;
-            } else {
-                aviso = "Límite máximo alcanzado (32 KB por archivo)";
-            }
+            char ch = (char)k;
+            if (edit_poner(&e, &ch, 1, DES_ESCRIBIR) != 0) aviso = "Límite máximo alcanzado (32 KB por archivo)";
         }
+        if (con_shift && e.sel_ini == e.cur) e.sel_ini = -1;
     }
 
     kclear();
@@ -1291,7 +1425,7 @@ int fs_edit(const char *nombre) {
         kprint("'.\n");
     } else if (guardar) {
         const char *err = 0;
-        if (escribir_contenido(i, edit_buf, (uint32_t)len, &err) != 0) {
+        if (escribir_contenido(i, edit_buf, (uint32_t)e.len, &err) != 0) {
             /* Sin bloques libres: se avisa y el archivo queda como estaba */
             if (recien_creado) liberar_nodo(i);
             kprint("Error: "); kprint(err); kprint(". No se guardó '"); kprint(nombre); kprint("'.\n");

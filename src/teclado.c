@@ -493,8 +493,14 @@ int teclado_poll_key(void) {
             if (sc == 0x2F) return KEY_CTRL_V;
             if (sc == 0x2D) return KEY_CTRL_X;
             if (sc == 0x26) return KEY_CTRL_L;
+            if (sc == 0x2C) return KEY_CTRL_Z;   /* Mejora 15: editor */
+            if (sc == 0x15) return KEY_CTRL_Y;
+            if (sc == 0x21) return KEY_CTRL_F;
+            if (sc == 0x13) return KEY_CTRL_R;
             continue;
         }
+
+        if (sc == 0x3D) { dead_key = 0; return KEY_F3; }   /* Mejora 15 */
 
         /* Teclado numerico (NumPad) */
         int nk = traducir_numpad(sc, shift);
