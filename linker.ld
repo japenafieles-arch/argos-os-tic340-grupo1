@@ -10,7 +10,9 @@ SECTIONS
     _kernel_end = .;
 }
 
-/* Depuración: paginacion_init() solo mapea los primeros 4 MB (mapeo
- * identidad). Si el kernel crece más allá, fallaría al arrancar con un
- * fallo de página difícil de entender. Mejor que falle al compilar. */
-ASSERT(_kernel_end <= 0x400000, "El kernel supera los 4 MB mapeados por paginacion_init() (mem.c)")
+/* Depuración: paginacion_init() solo mapea los primeros 8 MB (mapeo
+ * identidad, 2 tablas de páginas desde la Mejora 14). El último MB queda
+ * para el segmento de demostración de "mem seg" (DEMO_BASE en mem.c). Si el
+ * kernel crece más allá, fallaría al arrancar con un fallo de página
+ * difícil de entender. Mejor que falle al compilar. */
+ASSERT(_kernel_end <= 0x700000, "El kernel supera los 7 MB (ver paginacion_init() y DEMO_BASE en mem.c)")

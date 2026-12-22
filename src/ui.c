@@ -488,7 +488,7 @@ void ui_papelera(void) {
         kvga_texto_en(18, 3, kcol_dato(), n_s);
         kvga_texto_en(18 + u_slen(n_s), 3, kcol_tenue(), " elemento(s), ocupan ");
         kvga_texto_en(39 + u_slen(n_s), 3, kcol_dato(), o_s);
-        kvga_texto_en(39 + u_slen(n_s) + u_slen(o_s), 3, kcol_tenue(), " de los 128 lugares del disco");
+        kvga_texto_en(39 + u_slen(n_s) + u_slen(o_s), 3, kcol_tenue(), " de los " MAX_NODOS_TXT " lugares del disco");
 
         kvga_dibujar_caja(2, 5, 76, 15, kcol_fondo(), kcol_acento());
         kvga_texto_en(4, 6, kcol_acento(), "NOMBRE                       TIPO       VENÍA DE");
@@ -623,7 +623,7 @@ void ui_explorador_archivos(void) {
         u_uint_str((uint32_t)usados, nstr);
         kvga_texto_en(51, 2, kcol_tenue(), "Espacio: ");
         kvga_texto_en(60, 2, kcol_ok(), nstr);
-        kvga_texto_en(60 + u_slen(nstr), 2, kcol_tenue(), "/128 (32KB)");
+        kvga_texto_en(60 + u_slen(nstr), 2, kcol_tenue(), "/" MAX_NODOS_TXT " (32KB)");
 
         if (fs_hay_cambios()) {
             kvga_texto_en(2, 3, kcol_aviso(), "Aviso: tienes cambios sin guardar (pulsa G para guardar en el disco).");
@@ -1964,7 +1964,7 @@ int ui_menu_principal(void) {
         kvga_texto_en(px + u_slen(ram_s), 23, kcol_tenue(), " MB | Archivos: ");
         px += u_slen(ram_s) + 16;
         kvga_texto_en(px, 23, kcol_dato(), u_s);
-        kvga_texto_en(px + u_slen(u_s), 23, kcol_tenue(), "/128 (32KB)");
+        kvga_texto_en(px + u_slen(u_s), 23, kcol_tenue(), "/" MAX_NODOS_TXT " (32KB)");
 
         if (aviso[0]) {
             barra_inferior(aviso, 1);

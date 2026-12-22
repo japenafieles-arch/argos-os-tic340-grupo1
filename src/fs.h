@@ -2,7 +2,15 @@
 #define FS_H
 #include <stdint.h>
 
-#define MAX_NODOS 128
+/* Mejora 14 (Clase 12): 512 archivos y carpetas (antes 128). Los primeros
+ * NODOS_BASE siguen en el mismo lugar del disco; los demás van en una zona
+ * nueva, después de los bloques. Así los discos viejos se leen igual. */
+#define MAX_NODOS   512
+#define NODOS_BASE  128
+#define NODOS_EXTRA (MAX_NODOS - NODOS_BASE)
+#define FS_TXT2(x)  #x
+#define FS_TXT(x)   FS_TXT2(x)
+#define MAX_NODOS_TXT FS_TXT(MAX_NODOS)      /* "512", para armar mensajes */
 #define MAX_NOMBRE 33
 #define MAX_DATOS 4096   /* parte del archivo que vive dentro del nodo (igual que en v2) */
 

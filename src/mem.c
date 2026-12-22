@@ -54,7 +54,10 @@ typedef struct __attribute__((packed)) {
 
 #define GDT_N 6
 #define SEL_DEMO 0x28
-#define DEMO_BASE 0x00300000u
+/* Mejora 14: antes era 0x00300000, pero el kernel ya creció hasta ahí y
+ * "mem seg" escribía "ARGOS" encima de la tabla de nodos de TIC340FS.
+ * Ahora está al final de la zona mapeada (linker.ld lo comprueba). */
+#define DEMO_BASE 0x00700000u
 #define DEMO_LIMITE 0x0FFFFu
 
 static gdt_entrada_t gdt[GDT_N];
@@ -176,7 +179,11 @@ static void detener(const char *motivo, regs_t *r) {
 #define FIRMA(p) (0xA9050000u | (uint32_t)(p))
 
 static uint32_t dir_paginas[1024] __attribute__((aligned(4096)));
-static uint32_t tabla_identidad[1024] __attribute__((aligned(4096)));
+/* Mejora 14: 2 tablas de páginas = 8 MB mapeados (antes 1 tabla = 4 MB).
+ * Cada tabla tiene 1024 entradas x 4 KB = 4 MB (Clase 9). Con 512 nodos el
+ * kernel pasa de 4 MB, y sin la segunda tabla daría fallo de página. */
+#define TABLAS_IDENTIDAD 2
+static uint32_t tabla_identidad[TABLAS_IDENTIDAD * 1024] __attribute__((aligned(4096)));
 static uint32_t tabla_virtual[1024] __attribute__((aligned(4096)));
 static uint32_t tabla_mmio[1024] __attribute__((aligned(4096)));
 static uint8_t marcos[MAXM][4096] __attribute__((aligned(4096)));
@@ -207,10 +214,12 @@ void paginacion_init(uint32_t ram_kb) {
     for (int i = 0; i < 1024; i++) {
         dir_paginas[i] = 0;
         tabla_virtual[i] = 0;
-        tabla_identidad[i] = ((uint32_t)i * 4096u) | PG_P | PG_RW;
     }
+    for (int i = 0; i < TABLAS_IDENTIDAD * 1024; i++)
+        tabla_identidad[i] = ((uint32_t)i * 4096u) | PG_P | PG_RW;
     tabla_identidad[0] = 0;
-    dir_paginas[0] = (uint32_t)tabla_identidad | PG_P | PG_RW;
+    for (int t = 0; t < TABLAS_IDENTIDAD; t++)
+        dir_paginas[t] = (uint32_t)&tabla_identidad[t * 1024] | PG_P | PG_RW;
     dir_paginas[VBASE >> 22] = (uint32_t)tabla_virtual | PG_P | PG_RW;
     for (int f = 0; f < MAXM; f++) marco_pag[f] = -1;
 
@@ -357,7 +366,7 @@ static void mem_resumen(void) {
     kprint(" (CR0.PG=1)  CR3="); kprint_hex(leer_cr3(), 8);
     kprint("  páginas de 4 KB\n");
     kprint("  Tablas de páginas activas: "); kprint_dec((uint32_t)tablas);
-    kprint(" | mapeo identidad 0-4 MB | página 0 sin mapear\n");
+    kprint(" | mapeo identidad 0-8 MB | página 0 sin mapear\n");
     kprint("  Memoria virtual: "); kprint_hex(VBASE, 8);
     kprint(", "); kprint_dec(NPAG); kprint(" páginas, hasta ");
     kprint_dec(MAXM); kprint(" marcos físicos, swap en RAM\n");
@@ -621,7 +630,7 @@ int mem_paginacion_activa(void) {
 
 int mem_map_mmio(uint32_t phys_base, uint32_t size) {
     uint32_t pde_idx = phys_base >> 22;
-    if (pde_idx == 0 || pde_idx == (VBASE >> 22)) return -1;
+    if (pde_idx < TABLAS_IDENTIDAD || pde_idx == (VBASE >> 22)) return -1;
     uint32_t base_4m = pde_idx << 22;
     for (int i = 0; i < 1024; i++) tabla_mmio[i] = 0;
     uint32_t p_ini = (phys_base - base_4m) >> 12;

@@ -325,10 +325,10 @@ static void dibujar_facil_rendimiento(const char *aviso) {
     m_u32_str(kb_usados, s2);
     kvga_texto_en(4, 18, kcol_tenue(), "Archivos : ");
     kvga_texto_en(15, 18, kcol_dato(), s1);
-    kvga_texto_en(15 + m_slen(s1), 18, kcol_fondo(), "/128  (");
+    kvga_texto_en(15 + m_slen(s1), 18, kcol_fondo(), "/" MAX_NODOS_TXT "  (");
     int px = 15 + m_slen(s1) + 7;
     kvga_texto_en(px, 18, kcol_dato(), s2);
-    kvga_texto_en(px + m_slen(s2), 18, kcol_fondo(), "/512 KB)");
+    kvga_texto_en(px + m_slen(s2), 18, kcol_fondo(), "/2559 KB)");   /* 512 x 4095 B + 1024 x 512 B */
 
     kvga_texto_en(4, 19, kcol_tenue(), "Estado   : ");
     if (fs_estado_disco() == -2)
@@ -534,7 +534,7 @@ static void dibujar_tecnico(int n_procs, int sel, const char *aviso) {
     m_barra_progreso(13, 6, 14, pct_fs, m_color_carga(pct_fs, 1));
     kvga_texto_en(30, 6, kcol_caja(), "Nodos ");
     kvga_texto_en(36, 6, kcol_caja_tit(), s1);
-    kvga_texto_en(36 + m_slen(s1), 6, kcol_caja(), "/128 | ");
+    kvga_texto_en(36 + m_slen(s1), 6, kcol_caja(), "/" MAX_NODOS_TXT " | ");
     px = 36 + m_slen(s1) + 7;
     kvga_texto_en(px, 6, kcol_caja(), s2);
     kvga_texto_en(px + m_slen(s2), 6, kcol_caja(), " B");

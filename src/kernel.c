@@ -848,7 +848,7 @@ static void cmd_sysinfo(void) {
 
     cursor_pos(X, 11);
     kset_color(COLOR_CELESTE); kprint("TIC340FS   : ");
-    kset_color(0x0F); kprint_dec((uint32_t)usados); kprint("/128 nodos (32KB/arch)");
+    kset_color(0x0F); kprint_dec((uint32_t)usados); kprint("/" MAX_NODOS_TXT " nodos (32KB/arch)");
     kset_color(0x07); kprint(" ("); kprint_dec((uint32_t)archs); kprint(" arch, ");
     kprint_dec((uint32_t)dirs); kprint(" dir, "); kprint_dec(bytes_fs); kprint(" B)");
 

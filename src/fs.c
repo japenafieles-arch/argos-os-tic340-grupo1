@@ -117,14 +117,60 @@ static int      fat_sucia = 0;
 
 /* En el disco: LBA 1 superbloque, LBA 2.. nodos, luego FAT y bloques */
 #define LBA_NODOS       2u
-#define SECTORES_NODOS  ((uint32_t)((sizeof(nodo_t) * MAX_NODOS + 511u) / 512u))
+#define TAM_NODOS_BASE  ((uint32_t)(sizeof(nodo_t) * NODOS_BASE))
+#define TAM_PRIMER_BASE ((uint32_t)(sizeof(uint16_t) * NODOS_BASE))
+#define SECTORES_NODOS  ((TAM_NODOS_BASE + 511u) / 512u)
 #define LBA_FAT         1040u
-#define SECTORES_FAT    ((uint32_t)((sizeof(primer_bloque) + sizeof(fat) + 511u) / 512u))
+#define SECTORES_FAT    ((uint32_t)((TAM_PRIMER_BASE + sizeof(fat) + 511u) / 512u))
 #define LBA_BLOQUES     (LBA_FAT + 8u)
-_Static_assert(LBA_NODOS + (sizeof(nodo_t) * MAX_NODOS + 511u) / 512u <= LBA_FAT,
+_Static_assert(LBA_NODOS + (sizeof(nodo_t) * NODOS_BASE + 511u) / 512u <= LBA_FAT,
                "La tabla de nodos invade la zona de la FAT");
-_Static_assert((sizeof(uint16_t) * (MAX_NODOS + FS_NUM_BLOQUES) + 511u) / 512u <= 8u,
+_Static_assert((sizeof(uint16_t) * (NODOS_BASE + FS_NUM_BLOQUES) + 511u) / 512u <= 8u,
                "La FAT no cabe en sus 8 sectores");
+
+/* =====================================================================
+ * Mejora 14 (Clase 12: tabla de nodos y superbloque): de 128 a 512
+ * archivos y carpetas sin perder lo guardado.
+ *
+ * La tabla de 128 nodos termina justo antes de la FAT, así que no puede
+ * crecer en su lugar: mover la FAT y los bloques dejaría ilegibles los
+ * discos que ya existen. La solución es una SEGUNDA tabla al final:
+ *
+ *  LBA 1     2..1037         1040..1047  1048..2071   2080..2087   2088..5543
+ *  +-------+---------------+-----------+------------+------------+-----------------+
+ *  | super | nodos 0..127  |    FAT    |  bloques   | cabecera   | nodos 128..511  |
+ *  +-------+---------------+-----------+------------+------------+-----------------+
+ *   \______ igual que en los discos anteriores _____/ \______ Mejora 14 __________/
+ *
+ * La cabecera de la segunda tabla funciona como otro superbloque: tiene su
+ * firma, su suma de control y un MAPA DE BITS con un bit por nodo (1 = en
+ * uso). Gracias al mapa solo se leen y se escriben los nodos ocupados.
+ *
+ *  - Disco anterior: no tiene la firma, así que la zona nueva empieza vacía.
+ *  - ISO anterior con un disco nuevo: ve sus 128 nodos de siempre y no toca
+ *    la zona nueva; al volver a esta versión, los nodos extra reaparecen.
+ *    Ojo: si la ISO anterior guarda, libera los bloques que no conoce, y
+ *    los archivos extra de más de 4 KB quedan cortados en 4 KB.
+ * ===================================================================== */
+#define LBA_EXTRA         2080u                    /* cabecera (1) + primer_bloque extra (2) */
+#define SECTORES_CAB_EXTRA 3u
+#define LBA_NODOS_EXTRA   (LBA_EXTRA + 8u)
+#define SECT_POR_NODO     ((uint32_t)((sizeof(nodo_t) + 511u) / 512u))   /* 9 sectores */
+#define TAM_PRIMER_EXTRA  ((uint32_t)(sizeof(uint16_t) * NODOS_EXTRA))
+#define MAPA_EXTRA_BYTES  (NODOS_EXTRA / 8)
+
+typedef struct {
+    char     firma[8];                  /* "TIC340EX" */
+    uint32_t num_nodos;                 /* 384 */
+    uint32_t tam_nodo;                  /* sizeof(nodo_t) */
+    uint32_t checksum;                  /* suma de los nodos extra en uso */
+    uint8_t  mapa[MAPA_EXTRA_BYTES];    /* bit k = nodo 128 + k en uso */
+} cab_extra_t;
+
+_Static_assert(LBA_BLOQUES + FS_NUM_BLOQUES <= LBA_EXTRA, "Los bloques invaden la segunda tabla");
+_Static_assert(sizeof(cab_extra_t) <= 512, "La cabecera extra no cabe en un sector");
+_Static_assert(NODOS_EXTRA % 8 == 0 && sizeof(uint16_t) * NODOS_EXTRA <= 1024,
+               "primer_bloque extra no cabe en 2 sectores");
 
 static void fat_vaciar(void) {
     for (int b = 0; b < FS_NUM_BLOQUES; b++) { fat[b] = FAT_LIBRE; bloque_sucio[b] = 0; }
@@ -348,8 +394,21 @@ static int contiene_ci(const char *texto, const char *patron) {
 static uint32_t calc_checksum(void) {
     uint32_t sum = 0;
     const uint8_t *p = (const uint8_t *)nodos;
-    for (uint32_t i = 0; i < sizeof(nodos); i++) {
+    for (uint32_t i = 0; i < TAM_NODOS_BASE; i++) {
         sum = (sum * 31) + p[i];
+    }
+    return sum;
+}
+
+/* Mejora 14: suma de control de la segunda tabla (solo los nodos en uso) */
+static uint32_t calc_checksum_extra(void) {
+    uint32_t sum = 0;
+    for (int i = NODOS_BASE; i < MAX_NODOS; i++) {
+        if (nodos[i].tipo == NODO_LIBRE) continue;
+        const uint8_t *p = (const uint8_t *)&nodos[i];
+        sum = (sum * 31) + (uint32_t)i;
+        sum = (sum * 31) + primer_bloque[i];
+        for (uint32_t k = 0; k < sizeof(nodo_t); k++) sum = (sum * 31) + p[k];
     }
     return sum;
 }
@@ -358,7 +417,7 @@ static uint32_t calc_checksum(void) {
 static uint32_t calc_checksum_bloques(void) {
     uint32_t sum = 0;
     const uint8_t *p = (const uint8_t *)primer_bloque;
-    for (uint32_t i = 0; i < sizeof(primer_bloque); i++) sum = (sum * 31) + p[i];
+    for (uint32_t i = 0; i < TAM_PRIMER_BASE; i++) sum = (sum * 31) + p[i];
     p = (const uint8_t *)fat;
     for (uint32_t i = 0; i < sizeof(fat); i++) sum = (sum * 31) + p[i];
     for (int b = 0; b < FS_NUM_BLOQUES; b++) {
@@ -589,6 +648,81 @@ int fs_nodos_reparados_al_cargar(void) {
 
 static int fs_es_v2 = 0;   /* Mejora 6: el disco aún no tiene FAT */
 
+/* Mejora 14: lee la segunda tabla (nodos 128..511).
+ * 0 = leída (o el disco es anterior y no la tiene), 1 = la suma de control
+ * no coincide (se conserva y se revisa), -1 = error de lectura. */
+static int cargar_nodos_extra(void) {
+    static cab_extra_t cab;
+    if (ata_read_sector(LBA_EXTRA, sec_buf) != 0) return 0;    /* disco más corto: sin zona nueva */
+    cab = *(const cab_extra_t *)sec_buf;
+    const char *magic = "TIC340EX";
+    for (int i = 0; i < 8; i++) if (cab.firma[i] != magic[i]) return 0;
+    if (cab.num_nodos != NODOS_EXTRA || cab.tam_nodo != sizeof(nodo_t)) return 0;
+
+    uint8_t *pb = (uint8_t *)&primer_bloque[NODOS_BASE];
+    for (uint32_t pos = 0; pos < TAM_PRIMER_EXTRA; pos++) {
+        if (pos % 512u == 0 && ata_read_sector(LBA_EXTRA + 1u + pos / 512u, sec_buf) != 0) return -1;
+        pb[pos] = sec_buf[pos % 512u];
+    }
+    for (int k = 0; k < NODOS_EXTRA; k++) {
+        int i = NODOS_BASE + k;
+        if (!(cab.mapa[k / 8] & (1u << (k % 8)))) {            /* bit en 0: nodo libre */
+            primer_bloque[i] = SIN_BLOQUE;
+            continue;
+        }
+        uint8_t *dst = (uint8_t *)&nodos[i];
+        for (uint32_t s = 0; s < SECT_POR_NODO; s++) {
+            if (ata_read_sector(LBA_NODOS_EXTRA + (uint32_t)k * SECT_POR_NODO + s, sec_buf) != 0) return -1;
+            for (uint32_t b = 0; b < 512u && s * 512u + b < sizeof(nodo_t); b++) dst[s * 512u + b] = sec_buf[b];
+        }
+    }
+    return calc_checksum_extra() == cab.checksum ? 0 : 1;
+}
+
+/* Mejora 14: escribe los nodos extra (solo los sucios, o todos los que
+ * están en uso si 'todo' = 1) y al final su cabecera con el mapa de bits.
+ * Devuelve los sectores escritos, o -1 si falló el disco. */
+static int escribir_nodos_extra(int todo, uint32_t *nodos_esc) {
+    int escritos = 0, tocado = todo;
+    for (int k = 0; k < NODOS_EXTRA; k++) {
+        int i = NODOS_BASE + k;
+        if (nodo_sucio[i]) tocado = 1;
+        if (nodos[i].tipo == NODO_LIBRE) continue;             /* basta con su bit en 0 */
+        if (!todo && !nodo_sucio[i]) continue;
+        const uint8_t *src = (const uint8_t *)&nodos[i];
+        for (uint32_t s = 0; s < SECT_POR_NODO; s++) {
+            for (uint32_t b = 0; b < 512u; b++) {
+                uint32_t pos = s * 512u + b;
+                sec_buf[b] = pos < sizeof(nodo_t) ? src[pos] : 0;
+            }
+            if (ata_write_sector_raw(LBA_NODOS_EXTRA + (uint32_t)k * SECT_POR_NODO + s, sec_buf) != 0) return -1;
+            escritos++;
+        }
+        (*nodos_esc)++;
+    }
+    if (!tocado) return 0;                                     /* nada cambió en esta zona */
+
+    const uint8_t *pb = (const uint8_t *)&primer_bloque[NODOS_BASE];
+    for (uint32_t s = 0; s < 2u; s++) {
+        for (uint32_t b = 0; b < 512u; b++) {
+            uint32_t pos = s * 512u + b;
+            sec_buf[b] = pos < TAM_PRIMER_EXTRA ? pb[pos] : 0;
+        }
+        if (ata_write_sector_raw(LBA_EXTRA + 1u + s, sec_buf) != 0) return -1;
+    }
+    for (int b = 0; b < 512; b++) sec_buf[b] = 0;
+    cab_extra_t *cab = (cab_extra_t *)sec_buf;
+    const char *magic = "TIC340EX";
+    for (int i = 0; i < 8; i++) cab->firma[i] = magic[i];
+    cab->num_nodos = NODOS_EXTRA;
+    cab->tam_nodo  = sizeof(nodo_t);
+    cab->checksum  = calc_checksum_extra();
+    for (int k = 0; k < NODOS_EXTRA; k++)
+        if (nodos[NODOS_BASE + k].tipo != NODO_LIBRE) cab->mapa[k / 8] |= (uint8_t)(1u << (k % 8));
+    if (ata_write_sector_raw(LBA_EXTRA, sec_buf) != 0) return -1;
+    return escritos + (int)SECTORES_CAB_EXTRA;
+}
+
 static int fs_load(void) {
     fs_migrado_v1 = 0;
     fs_es_v2 = 0;
@@ -606,7 +740,7 @@ static int fs_load(void) {
     }
 
     if ((sb->version != FS_VERSION_V2 && sb->version != FS_VERSION_V3) ||
-        sb->total_nodos != MAX_NODOS || sb->max_datos != MAX_DATOS) {
+        sb->total_nodos != NODOS_BASE || sb->max_datos != MAX_DATOS) {
         return -1;
     }
     /* Mejora 6: un disco v3 debe tener la FAT donde la buscamos */
@@ -625,7 +759,7 @@ static int fs_load(void) {
     uint8_t p_tut = es_v3 ? sb->tutorial_visto : 0;   /* Mejora 13 */
 
     uint8_t *dest = (uint8_t *)nodos;
-    uint32_t total = sizeof(nodos);
+    uint32_t total = TAM_NODOS_BASE;
     uint32_t sectores = (total + 511u) / 512u;
 
     for (uint32_t s = 0; s < sectores; s++) {
@@ -641,13 +775,13 @@ static int fs_load(void) {
     int bloques_ok = 1;
     if (es_v3) {
         uint8_t *fdest = (uint8_t *)primer_bloque;          /* primer_bloque y luego fat */
-        uint32_t ftotal = sizeof(primer_bloque) + sizeof(fat);
+        uint32_t ftotal = TAM_PRIMER_BASE + sizeof(fat);
         for (uint32_t s = 0; s < SECTORES_FAT; s++) {
             if (ata_read_sector(LBA_FAT + s, sec_buf) != 0) return -1;
             for (uint32_t b = 0; b < 512u && s * 512u + b < ftotal; b++) {
                 uint32_t pos = s * 512u + b;
-                if (pos < sizeof(primer_bloque)) fdest[pos] = sec_buf[b];
-                else ((uint8_t *)fat)[pos - sizeof(primer_bloque)] = sec_buf[b];
+                if (pos < TAM_PRIMER_BASE) fdest[pos] = sec_buf[b];
+                else ((uint8_t *)fat)[pos - TAM_PRIMER_BASE] = sec_buf[b];
             }
         }
         for (int b = 0; b < FS_NUM_BLOQUES; b++) {
@@ -659,7 +793,12 @@ static int fs_load(void) {
         fs_es_v2 = 1;              /* se pasará a v3 en el próximo guardado */
     }
 
-    int suma_ok = (calc_checksum() == esperada) && bloques_ok;
+    /* Mejora 14: la segunda tabla se lee después de la FAT, porque sus
+     * archivos grandes también usan bloques encadenados. */
+    int extra = es_v3 ? cargar_nodos_extra() : 0;
+    if (extra < 0) return -1;
+
+    int suma_ok = (calc_checksum() == esperada) && bloques_ok && extra == 0;
     int reparados = fs_sanear_nodos();
     if (!suma_ok) {
         /* Antes: cualquier diferencia en la suma de control borraba TODOS
@@ -823,7 +962,7 @@ int fs_mkdir(const char *nombre) {
         return -1;
     }
     int i = nodo_libre();
-    if (i == -1) { kprint("Error: no quedan nodos libres (máximo 128).\n"); return -1; }
+    if (i == -1) { kprint("Error: no quedan nodos libres (máximo " MAX_NODOS_TXT ").\n"); return -1; }
     nodos[i].tipo = NODO_DIR;
     nodos[i].padre = dir_actual;
     nodos[i].tam = 0;
@@ -843,7 +982,7 @@ int fs_touch(const char *nombre) {
     int ex = buscar(nombre, dir_actual);
     if (ex != -1) return ex;
     int i = nodo_libre();
-    if (i == -1) { kprint("Error: no quedan nodos libres (máximo 128).\n"); return -1; }
+    if (i == -1) { kprint("Error: no quedan nodos libres (máximo " MAX_NODOS_TXT ").\n"); return -1; }
     nodos[i].tipo = NODO_ARCH;
     nodos[i].padre = dir_actual;
     nodos[i].tam = 0;
@@ -1301,7 +1440,7 @@ int fs_cp(const char *origen, const char *destino) {
         }
         dst = nodo_libre();
         if (dst == -1) {
-            kprint("Error: no quedan nodos libres (máximo 128).\n");
+            kprint("Error: no quedan nodos libres (máximo " MAX_NODOS_TXT ").\n");
             return -1;
         }
         nodos[dst].tipo = NODO_ARCH;
@@ -1542,7 +1681,7 @@ void fs_df(void) {
     uint32_t pct_datos = (bytes_usados * 100) / cap_datos;
     int bl_libres = fs_bloques_libres();
     int bl_usados = FS_NUM_BLOQUES - bl_libres;
-    uint32_t sectores_tabla = ((uint32_t)sizeof(nodos) + 511u) / 512u;
+    uint32_t sectores_tabla = SECTORES_NODOS;
 
     kset_color(0x0D);
     kprint("=== Espacio del Sistema de Archivos (TIC340FS) ===\n");
@@ -1580,6 +1719,9 @@ void fs_df(void) {
     kprint("             FAT en LBA "); kprint_dec(LBA_FAT); kprint("..");
     kprint_dec(LBA_FAT + SECTORES_FAT - 1u); kprint("  |  bloques en LBA ");
     kprint_dec(LBA_BLOQUES); kprint(".."); kprint_dec(LBA_BLOQUES + FS_NUM_BLOQUES - 1u); kprint("\n");
+    kprint("             Segunda tabla: nodos "); kprint_dec(NODOS_BASE); kprint(".."); kprint_dec(MAX_NODOS - 1);
+    kprint(" en LBA "); kprint_dec(LBA_EXTRA); kprint("..");
+    kprint_dec(LBA_NODOS_EXTRA + NODOS_EXTRA * SECT_POR_NODO - 1u); kprint("\n");
 
     kset_color(0x0B); kprint("  Estado   : ");
     if (fs_disco_st == -2) {
@@ -1745,7 +1887,7 @@ static void llenar_superbloque_v3(uint32_t cksum, uint32_t cksum_bloques) {
     const char *magic = "TIC340FS";
     for (int i = 0; i < 8; i++) sb->firma[i] = magic[i];
     sb->version      = FS_VERSION_V3;
-    sb->total_nodos  = MAX_NODOS;
+    sb->total_nodos  = NODOS_BASE;   /* los demás van en la segunda tabla (Mejora 14) */
     sb->checksum     = cksum;
     sb->max_datos    = MAX_DATOS;
     sb->pref_kbd     = pref_kbd_mem;
@@ -1762,12 +1904,12 @@ static void llenar_superbloque_v3(uint32_t cksum, uint32_t cksum_bloques) {
 
 /* Mejora 6: escribe los sectores de la FAT (primer_bloque + fat) */
 static int escribir_fat(void) {
-    uint32_t total = sizeof(primer_bloque) + sizeof(fat);
+    uint32_t total = TAM_PRIMER_BASE + sizeof(fat);
     for (uint32_t s = 0; s < SECTORES_FAT; s++) {
         for (uint32_t b = 0; b < 512u; b++) {
             uint32_t pos = s * 512u + b;
-            if (pos < sizeof(primer_bloque)) sec_buf[b] = ((const uint8_t *)primer_bloque)[pos];
-            else if (pos < total) sec_buf[b] = ((const uint8_t *)fat)[pos - sizeof(primer_bloque)];
+            if (pos < TAM_PRIMER_BASE) sec_buf[b] = ((const uint8_t *)primer_bloque)[pos];
+            else if (pos < total) sec_buf[b] = ((const uint8_t *)fat)[pos - TAM_PRIMER_BASE];
             else sec_buf[b] = 0;
         }
         if (ata_write_sector_raw(LBA_FAT + s, sec_buf) != 0) return -1;
@@ -1778,7 +1920,7 @@ static int escribir_fat(void) {
 /* Escribe en disco un sector de la tabla de nodos (sector s, LBA 2 + s). */
 static int escribir_sector_nodos(uint32_t s) {
     const uint8_t *src = (const uint8_t *)nodos;
-    uint32_t total = sizeof(nodos);
+    uint32_t total = TAM_NODOS_BASE;
     for (int b = 0; b < 512; b++) sec_buf[b] = 0;
     uint32_t offset = s * 512u;
     uint32_t copiar = (total - offset < 512u) ? (total - offset) : 512u;
@@ -1792,8 +1934,7 @@ static int escribir_sector_nodos(uint32_t s) {
 static int escribir_fs_completo(const char **err_out) {
     uint32_t cksum = calc_checksum();
     uint32_t cksum_bloques = calc_checksum_bloques();
-    uint32_t total = sizeof(nodos);
-    uint32_t sectores = (total + 511u) / 512u;
+    uint32_t sectores = SECTORES_NODOS;
     int disco_al_dia = (fs_disco_st == 0 && !fs_migrado_v1 && !fs_es_v2);
     uint32_t escritos = 0, nodos_esc = 0;
     ult_bloques_escritos = 0;
@@ -1808,13 +1949,13 @@ static int escribir_fs_completo(const char **err_out) {
             }
         }
         escritos = sectores;
-        for (int i = 0; i < MAX_NODOS; i++) if (nodos[i].tipo != NODO_LIBRE || nodo_sucio[i]) nodos_esc++;
+        for (int i = 0; i < NODOS_BASE; i++) if (nodos[i].tipo != NODO_LIBRE || nodo_sucio[i]) nodos_esc++;
     } else {
         /* Un nodo ocupa sizeof(nodo_t) bytes y puede caer en varios sectores:
          * del byte i*tam hasta (i+1)*tam - 1. Los nodos van en orden, así que
          * basta recordar el último sector escrito para no repetirlo. */
         uint32_t ultimo = 0xFFFFFFFFu;
-        for (int i = 0; i < MAX_NODOS; i++) {
+        for (int i = 0; i < NODOS_BASE; i++) {
             if (!nodo_sucio[i]) continue;
             nodos_esc++;
             uint32_t ini = ((uint32_t)i * sizeof(nodo_t)) / 512u;
@@ -1830,6 +1971,14 @@ static int escribir_fs_completo(const char **err_out) {
             }
         }
     }
+
+    /* Mejora 14: segunda tabla (nodos 128..511) */
+    int sec_extra = escribir_nodos_extra(!disco_al_dia, &nodos_esc);
+    if (sec_extra < 0) {
+        if (err_out) *err_out = "Error escribiendo la segunda tabla de nodos";
+        return -1;
+    }
+    escritos += (uint32_t)sec_extra;
 
     /* Mejora 6: FAT y bloques. Si el disco no estaba al día se escribe la
      * FAT entera y todos los bloques en uso; si no, solo lo que cambió. */
@@ -1878,7 +2027,10 @@ static int escribir_fs_completo(const char **err_out) {
 /* Sectores que escribiría un guardado completo: superbloque + nodos +
  * FAT + bloques en uso (Mejora 6) */
 static uint32_t sectores_posibles(void) {
-    return 1u + SECTORES_NODOS + SECTORES_FAT + (uint32_t)(FS_NUM_BLOQUES - fs_bloques_libres());
+    uint32_t extra = 0;                                        /* Mejora 14 */
+    for (int i = NODOS_BASE; i < MAX_NODOS; i++) if (nodos[i].tipo != NODO_LIBRE) extra += SECT_POR_NODO;
+    if (extra) extra += SECTORES_CAB_EXTRA;
+    return 1u + SECTORES_NODOS + SECTORES_FAT + extra + (uint32_t)(FS_NUM_BLOQUES - fs_bloques_libres());
 }
 
 /* Mejora 3: lo llama teclado_getkey() mientras espera una tecla.
@@ -1991,7 +2143,7 @@ int fs_guardar_silencioso(const char *nombre, const char *contenido, const char 
     } else {
         idx = nodo_libre();
         if (idx == -1) {
-            if (err_out) *err_out = "Sin nodos libres en TIC340FS (128/128)";
+            if (err_out) *err_out = "Sin nodos libres en TIC340FS (" MAX_NODOS_TXT "/" MAX_NODOS_TXT ")";
             return -1;
         }
         nodos[idx].tipo = NODO_ARCH;
@@ -2090,7 +2242,7 @@ int fs_mkdir_silencioso(const char *nombre, const char **err_out) {
     }
     int i = nodo_libre();
     if (i == -1) {
-        if (err_out) *err_out = "Espacio lleno (máximo 128 archivos/carpetas)";
+        if (err_out) *err_out = "Espacio lleno (máximo " MAX_NODOS_TXT " archivos/carpetas)";
         return -1;
     }
     nodos[i].tipo = NODO_DIR;
@@ -2229,7 +2381,7 @@ static void nombre_libre_en(int16_t dir, const char *base, char *out) {
 static int mover_a_papelera(int i, const char **err) {
     int16_t pap = papelera_id(1);
     if (pap == -1) {
-        if (err) *err = "No hay espacio para crear la Papelera (128/128)";
+        if (err) *err = "No hay espacio para crear la Papelera (" MAX_NODOS_TXT "/" MAX_NODOS_TXT ")";
         return -1;
     }
     if (i == pap) {
@@ -2608,7 +2760,7 @@ int fs_copiar_silencioso(const char *origen, const char *destino, const char **e
         }
         dst = nodo_libre();
         if (dst == -1) {
-            if (err_out) *err_out = "Espacio lleno (128/128 nodos)";
+            if (err_out) *err_out = "Espacio lleno (" MAX_NODOS_TXT "/" MAX_NODOS_TXT " nodos)";
             return -1;
         }
         nodos[dst].tipo = NODO_ARCH;
@@ -2787,7 +2939,7 @@ int fs_guardar_raiz_archivo(const char *nombre, const char *contenido, const cha
     } else {
         idx = nodo_libre();
         if (idx == -1) {
-            if (err_out) *err_out = "Espacio lleno en TIC340FS (128/128)";
+            if (err_out) *err_out = "Espacio lleno en TIC340FS (" MAX_NODOS_TXT "/" MAX_NODOS_TXT ")";
             return -1;
         }
         nodos[idx].tipo = NODO_ARCH;
@@ -3003,7 +3155,7 @@ int16_t fs_dir_raiz(const char *nombre, int crear, const char **err_out) {
     }
     i = nodo_libre();
     if (i == -1) {
-        if (err_out) *err_out = "Sin nodos libres en TIC340FS (128/128)";
+        if (err_out) *err_out = "Sin nodos libres en TIC340FS (" MAX_NODOS_TXT "/" MAX_NODOS_TXT ")";
         return -1;
     }
     nodos[i].tipo = NODO_DIR;
@@ -3048,7 +3200,7 @@ int fs_guardar_en_dir(int16_t dir, const char *nombre, const char *texto, const 
     } else {
         idx = nodo_libre();
         if (idx == -1) {
-            if (err_out) *err_out = "Sin nodos libres en TIC340FS (128/128)";
+            if (err_out) *err_out = "Sin nodos libres en TIC340FS (" MAX_NODOS_TXT "/" MAX_NODOS_TXT ")";
             return -1;
         }
         nodos[idx].tipo = NODO_ARCH;
