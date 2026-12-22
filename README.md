@@ -2,6 +2,9 @@
 
 Sistema operativo de consola para x86 (32 bits), arrancado con GRUB (multiboot).
 
+**¿Quieres instalarlo?** Sigue la [Guía práctica de implementación](GUIA_DE_IMPLEMENTACION.md).
+La ISO y el instalador para Windows están en [`descargas/`](descargas/).
+
 ## Estructura
 
 ```
@@ -96,7 +99,7 @@ hace falta este paso una vez por computadora.
 La ISO queda lista para usar sin nada más; si la nube no responde, prueba sola
 la pasarela del PC. (También sirve Fly.io con `fly deploy` desde `nube/`.)
 
-Internet → *5. Verificar conexión* revisa paso a paso tarjeta, IP (DHCP), DNS y
+Internet → *6. Verificar conexión* revisa paso a paso tarjeta, IP (DHCP), DNS y
 pasarela, y dice qué hacer. La pasarela elegida se guarda en `pasarela.cfg`
 (escribe `auto` para volver a la del PC).
 

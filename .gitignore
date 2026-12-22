@@ -4,6 +4,7 @@ build/
 *.d
 *.elf
 *.iso
+!descargas/argos_os.iso
 
 # Python
 __pycache__/
