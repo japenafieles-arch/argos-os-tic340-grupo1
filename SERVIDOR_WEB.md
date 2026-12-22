@@ -332,9 +332,10 @@ servidor             enciende el servidor (ESC lo apaga)
 **En Windows:** `http://localhost:47880/Prueba.html` y, para ver todos los
 archivos, `http://localhost:47880/`.
 
-**Importante:** ArgosOS es monotarea, así que el servidor atiende solo
-mientras su pantalla está abierta (como un programa en primer plano). Si se
-cierra, el navegador se queda esperando y luego dice que no hay respuesta.
+**Importante:** en su primera versión, el servidor atendía solo mientras su
+pantalla estaba abierta. Desde la Mejora 8 puede seguir en segundo plano
+(`servidor fondo`) y desde la Mejora 17 es un proceso con su propio turno de
+CPU (ver MEJORA_17_MULTITAREA.md).
 
 ---
 

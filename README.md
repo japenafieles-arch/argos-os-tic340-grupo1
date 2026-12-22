@@ -20,7 +20,8 @@ ArgosOS/
 │   ├── recordatorio.c Recordatorios en segundo plano (Mejora 4)
 │   ├── ata.c         Driver de disco ATA
 │   ├── mem.c         Gestión de memoria
-│   ├── proc.c        Procesos y planificador
+│   ├── proc.c        Procesos (PCB) y simulador de planificación
+│   ├── multitarea.c  Multitarea real: Round Robin con la IRQ0 (Mejora 17)
 │   ├── teclado.c     Driver de teclado
 │   ├── reloj.c       Reloj y zona horaria
 │   ├── audit.c       Registro de auditoría
@@ -167,9 +168,11 @@ comentarios "Mejora N" para ubicarla.
 | 14. 512 archivos y carpetas (antes 128) | 12 (superbloque, nodos), 9 (páginas) | fs.c, fs.h, mem.c, linker.ld | `df`, `mem` |
 | 15. Deshacer, buscar y reemplazar en el editor | 5 (pila) | deshacer.c, fs.c, teclado.c | `edit carta.txt` y Ctrl+Z, Ctrl+Y, Ctrl+F, F3, Ctrl+R |
 | 16. Subir archivos desde Windows | 11 (E/S), 12 (archivos) | servidor_web.c, recordatorio.c | `servidor fondo` y abrir `http://localhost:47880/subir` |
+| 17. Multitarea real con Round Robin | 13 (PCB, estados), 14 (quantum), 17 (semáforos) | multitarea.c, reloj.c, semaforo.c, servidor_web.c, descargas.c | `multitarea` y la tecla N; `multitarea prueba` con el servidor encendido |
 
 Las mejoras 9 a 13 están en [MEJORAS_9_13.md](MEJORAS_9_13.md) y las 14 a 16
-en [MEJORAS_14_16.md](MEJORAS_14_16.md).
+en [MEJORAS_14_16.md](MEJORAS_14_16.md). La 17 está en
+[MEJORA_17_MULTITAREA.md](MEJORA_17_MULTITAREA.md).
 
 Las mejoras 6, 7 y 8 (archivos de 32 KB, base de datos y servidor en segundo
 plano) se explican con su código en [MEJORAS_FINALES.md](MEJORAS_FINALES.md);
