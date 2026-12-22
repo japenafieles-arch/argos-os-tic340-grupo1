@@ -1484,7 +1484,7 @@ static void ui_menu_internet(void) {
         "4. Diccionario Escolar (Español / Inglés)",
         "5. Traductor Rápido (Español / Inglés)",
         "6. Verificar conexión a Internet",
-        "7. Servidor Web (ver tus páginas en Windows)",
+        "7. Servidor Web (ver y subir archivos desde Windows)",
         "8. Volver al Menú Principal"
     };
     static const char * const descs[N_OPS] = {
@@ -1494,7 +1494,7 @@ static void ui_menu_internet(void) {
         "Consulta definiciones claras de palabras en español o inglés",
         "Traduce palabras y frases entre español e inglés al instante",
         "Comprueba la conexión de red y el acceso a los servicios",
-        "Publica tus .html (F = sigue en segundo plano): localhost:47880",
+        "Pasa archivos de Windows a ArgosOS y muestra tus páginas .html",
         "Regresa a la pantalla principal de ARGOS OS"
     };
 

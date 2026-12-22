@@ -81,7 +81,7 @@ static const paso_t pasos[N_PASOS] = {
         "Puedes moverte con las flechas y Enter, o pulsar su tecla." } },
     { "Escribir y GUARDAR",
       { "Con 3 Crear Nuevo haces un documento o una carpeta.",
-        "",
+        "¿Te equivocaste al escribir? Ctrl+Z lo deshace.",
         "Lo que escribes queda en la memoria. Para que no se pierda al",
         "apagar, entra a 6 Guardar. Si el ícono Guardar dice",
         "\"¡Pendiente!\", tienes cambios sin guardar.",

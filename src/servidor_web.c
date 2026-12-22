@@ -37,6 +37,11 @@
  * apropiativa, Clase 14): cada vez que el
  * programa de primer plano espera (una tecla, un tic), reloj_hlt() le da un
  * turno al servidor antes de dormir la CPU. Ver tarea_fondo().
+ *
+ * Mejora 16 (Clases 11 y 12): ahora también RECIBE archivos. En la página
+ * http://localhost:47880/subir hay un botón "Subir archivo"; el navegador
+ * manda el archivo con el método PUT de HTTP ("guarda esto en esta ruta")
+ * y ArgosOS lo escribe en TIC340FS. Ver la PARTE 5.
  */
 #include <stdint.h>
 #include "servidor_web.h"
@@ -47,6 +52,7 @@
 #include "audit.h"
 #include "proc.h"
 #include "basedatos.h"
+#include "recordatorio.h"
 
 extern void kprint(const char *s);
 extern void kprint_dec(uint32_t v);
@@ -70,6 +76,7 @@ extern uint8_t kcol_aviso(void);
 extern uint8_t kcol_tenue(void);
 extern uint8_t kcol_dato(void);
 extern const char *kernel_usuario_corto(void);
+extern int kernel_sesion_abierta(void);
 
 #define TCP_FIN   0x01
 #define TCP_SYN   0x02
@@ -78,8 +85,11 @@ extern const char *kernel_usuario_corto(void);
 #define TCP_ACK   0x10
 
 #define MAX_CONEX     8        /* conexiones a la vez (Chrome abre hasta 6) */
-#define PET_MAX       2048     /* bytes de la petición que se guardan */
-#define RESP_MAX      12288    /* cabecera + archivo convertido a UTF-8 */
+#define PET_MAX       4096     /* bytes de la petición que se guardan */
+#define RESP_MAX      24576    /* cabecera + página armada en UTF-8 */
+#define CUERPO_MAX    (RESP_MAX - 512)   /* se reservan 512 B para la cabecera */
+#define SUBIDA_MAX    65536    /* Mejora 16: bytes de un archivo que llega (UTF-8) */
+#define SUBIDA_TOPE   1048576  /* más que esto ni se recibe: se rechaza de una vez */
 #define MI_VENTANA    4096     /* ventana TCP que anunciamos */
 #define T_REENVIO     100      /* tics (1 s) sin ACK -> reenviar */
 #define MAX_REENVIOS  6
@@ -90,6 +100,7 @@ enum {
     C_LIBRE = 0,      /* la casilla de la tabla está vacía */
     C_SYN_RECIBIDO,   /* llegó SYN, enviamos SYN+ACK, esperamos el ACK */
     C_ABIERTA,        /* conexión establecida, esperando la petición */
+    C_SUBIENDO,       /* Mejora 16: llegó un PUT, faltan bytes del archivo */
     C_RESPONDIENDO    /* enviando la respuesta y luego FIN */
 };
 
@@ -118,6 +129,9 @@ typedef struct {
     int16_t  arch_id;      /* -1 = el cuerpo está en resp */
     uint32_t arch_tam;     /* bytes del archivo en TIC340FS */
     int      cab_len;      /* bytes de la cabecera en resp */
+    /* Mejora 16: archivo que está llegando con PUT */
+    uint32_t sub_total;    /* Content-Length: bytes que va a mandar */
+    uint32_t sub_llegaron; /* bytes que ya llegaron */
 } conexion_t;
 
 static conexion_t conex[MAX_CONEX];
@@ -286,7 +300,13 @@ static uint32_t utf8_de_archivo(int16_t id, uint32_t tam, uint32_t desde, char *
  *  PARTE 1: TCP del lado del servidor
  * ====================================================================== */
 
-static void liberar(conexion_t *c) { c->estado = C_LIBRE; cambios = 1; }
+static conexion_t *subida_de = 0;   /* Mejora 16: conexión que está usando el búfer de subida */
+
+static void liberar(conexion_t *c) {
+    if (subida_de == c) subida_de = 0;       /* se cortó a medias: el búfer queda libre */
+    c->estado = C_LIBRE;
+    cambios = 1;
+}
 
 /* Cuántos datos de respuesta hay: los bytes van de iss+1 a iss+resp_len,
  * y el FIN ocupa un número de secuencia más (iss+1+resp_len). */
@@ -378,6 +398,10 @@ static conexion_t *casilla_nueva(void) {
 }
 
 static void armar_respuesta(conexion_t *c);   /* PARTE 2 */
+static int  es_subida(conexion_t *c);         /* PARTE 5 */
+static void subida_empezar(conexion_t *c);
+static void subida_datos(conexion_t *c, const uint8_t *d, int n);
+static void subida_terminar(conexion_t *c);
 
 /* ¿Ya llegó la petición completa? (termina con una línea vacía) */
 static int peticion_completa(conexion_t *c) {
@@ -468,10 +492,16 @@ void servidor_web_rx(uint32_t src_ip, const uint8_t *p, int len) {
     int mandar_ack = 0;
     if (plen > 0) {
         if (seq == c->rcv_nxt) {
-            for (int i = 0; i < plen; i++)
-                if (c->pet_len < PET_MAX - 1) c->pet[c->pet_len++] = (char)datos[i];
-            c->pet[c->pet_len] = '\0';
-            c->rcv_nxt += (uint32_t)plen;
+            int acepta = plen;
+            if (c->estado == C_SUBIENDO) {
+                subida_datos(c, datos, plen);       /* Mejora 16: parte del archivo */
+            } else if (c->estado == C_ABIERTA) {
+                if (acepta > PET_MAX - 1 - c->pet_len) acepta = PET_MAX - 1 - c->pet_len;
+                for (int i = 0; i < acepta; i++) c->pet[c->pet_len++] = (char)datos[i];
+                c->pet[c->pet_len] = '\0';
+            }
+            /* Solo se confirma lo que se guardó: lo que no cupo lo reenvía TCP */
+            c->rcv_nxt += (uint32_t)acepta;
         }
         mandar_ack = 1;   /* fuera de orden o repetido: ACK repetido pide reenvío */
     }
@@ -484,10 +514,25 @@ void servidor_web_rx(uint32_t src_ip, const uint8_t *p, int len) {
     }
 
     if (c->estado == C_ABIERTA && (peticion_completa(c) || (c->fin_recibido && c->pet_len == 0))) {
-        if (c->pet_len > 0) armar_respuesta(c);   /* PARTE 2 */
-        else c->resp_len = 0;                     /* cerró sin pedir nada: solo FIN */
-        c->estado = C_RESPONDIENDO;
-        mandar_ack = 0;                           /* los datos ya llevan el ACK */
+        if (es_subida(c)) {
+            subida_empezar(c);                    /* PARTE 5: queda en C_SUBIENDO */
+        } else {
+            if (c->pet_len > 0) armar_respuesta(c);   /* PARTE 2 */
+            else c->resp_len = 0;                     /* cerró sin pedir nada: solo FIN */
+            c->estado = C_RESPONDIENDO;
+            mandar_ack = 0;                           /* los datos ya llevan el ACK */
+        }
+    }
+    if (c->estado == C_SUBIENDO) {
+        if (c->sub_llegaron >= c->sub_total) {    /* llegó completo: guardar y responder */
+            subida_terminar(c);
+            c->estado = C_RESPONDIENDO;
+            mandar_ack = 0;
+        } else if (c->fin_recibido) {             /* cerró a medias: no se guarda nada */
+            enviar_ack(c);
+            liberar(c);
+            return;
+        }
     }
 
     if (c->estado == C_RESPONDIENDO) {
@@ -547,7 +592,7 @@ static char cuerpo[RESP_MAX];      /* cuerpo de la respuesta (página, archivo..
 static int  cuerpo_len = 0;
 
 static void c_add(const char *s) {
-    while (*s && cuerpo_len < RESP_MAX - 1) cuerpo[cuerpo_len++] = *s++;
+    while (*s && cuerpo_len < CUERPO_MAX) cuerpo[cuerpo_len++] = *s++;
 }
 
 /* Agrega un nombre del disco (código VGA) como texto HTML en UTF-8 */
@@ -557,7 +602,7 @@ static void c_add_nombre(const char *s) {
         else if (*s == '>') c_add("&gt;");
         else if (*s == '&') c_add("&amp;");
         else if (*s == '"') c_add("&quot;");
-        else cuerpo_len += vga_a_utf8(s, 1, cuerpo + cuerpo_len, RESP_MAX - 1 - cuerpo_len);
+        else cuerpo_len += vga_a_utf8(s, 1, cuerpo + cuerpo_len, CUERPO_MAX - cuerpo_len);
     }
 }
 
@@ -595,35 +640,97 @@ static const char *base_titulo(int16_t dir) {
     return t;
 }
 
-/* Lista de una carpeta (cuando se pide "/" y no hay index.html) */
-static void pagina_carpeta(int16_t dir) {
+/* Mejora 16: parte de la página que sube los archivos. La ejecuta el
+ * navegador de Windows. Por cada archivo elegido hace la petición
+ *     PUT /carpeta/nombre.txt      (y el contenido va en el cuerpo)
+ * Si ya existe, ArgosOS contesta 409 y se pregunta antes de reemplazarlo. */
+static const char pagina_subir[] =
+"<div id=\"zona\"><p><b>Subir archivos a ArgosOS</b></p>"
+"<input type=\"file\" id=\"elegir\" multiple hidden>"
+"<button onclick=\"elegir.click()\">Subir archivo</button>"
+"<p><small>También puedes arrastrarlos aquí. Solo texto (.txt, .html, .css, .js, .csv...) de hasta 32 KB.</small></p>"
+"<ul id=\"avisos\"></ul></div>\n"
+"<script>\n"
+"const zona = document.getElementById('zona'), avisos = document.getElementById('avisos');\n"
+"const elegir = document.getElementById('elegir');\n"
+"const carpeta = document.body.dataset.carpeta;\n"
+"function avisar(texto, bien) {\n"
+"  const li = document.createElement('li');\n"
+"  li.textContent = texto; li.className = bien ? 'bien' : 'mal';\n"
+"  avisos.append(li);\n"
+"}\n"
+"// TIC340FS: sin espacios ni signos raros, 32 letras como máximo\n"
+"function nombreParaArgos(n) {\n"
+"  n = n.normalize('NFC').replace(/[^\\w.()\u00e1\u00e9\u00ed\u00f3\u00fa\u00c1\u00c9\u00cd\u00d3\u00da\u00fc\u00dc\u00f1\u00d1-]+/g, '_');\n"
+"  const punto = n.lastIndexOf('.'), ext = punto > 0 ? n.slice(punto).slice(0, 10) : '';\n"
+"  return n.length <= 32 ? n : n.slice(0, 32 - ext.length) + ext;\n"
+"}\n"
+"async function subir(archivo) {\n"
+"  const nombre = nombreParaArgos(archivo.name);\n"
+"  if (archivo.size > 65536) { avisar(nombre + ': pasa de 32 KB, no cabe', false); return; }\n"
+"  const ruta = (carpeta + nombre).split('/').map(encodeURIComponent).join('/');\n"
+"  try {\n"
+"    let r = await fetch(ruta, { method: 'PUT', body: archivo });\n"
+"    if (r.status === 409) {\n"
+"      if (!confirm('Ya existe ' + nombre + ' en ArgosOS. \\u00bfReemplazarlo?')) { avisar(nombre + ': no se cambi\\u00f3', false); return; }\n"
+"      r = await fetch(ruta + '?reemplazar=1', { method: 'PUT', body: archivo });\n"
+"    }\n"
+"    avisar(nombre + ': ' + await r.text(), r.ok);\n"
+"  } catch (e) { avisar(nombre + ': no hubo respuesta de ArgosOS', false); }\n"
+"}\n"
+"async function subirTodos(lista) {\n"
+"  avisos.innerHTML = '';\n"
+"  for (const a of [...lista]) await subir(a);\n"
+"  elegir.value = '';\n"
+"  const p = new DOMParser().parseFromString(await (await fetch(location.href)).text(), 'text/html');\n"
+"  document.getElementById('lista').innerHTML = p.getElementById('lista').innerHTML;\n"
+"}\n"
+"elegir.onchange = () => subirTodos(elegir.files);\n"
+"document.ondragover = e => { e.preventDefault(); zona.className = 'encima'; };\n"
+"document.ondragleave = () => zona.className = '';\n"
+"document.ondrop = e => { e.preventDefault(); zona.className = ''; subirTodos(e.dataTransfer.files); };\n"
+"</script>";
+
+/* Lista de una carpeta. Se muestra en "/" (si no hay index.html) y siempre
+ * en "/subir" + carpeta. Con 512 archivos (Mejora 14) puede no caber en una
+ * respuesta: entonces se corta y se enlaza la página que sigue (?desde=N). */
+static void pagina_carpeta(int16_t dir, int desde) {
     static fs_item_t items[MAX_NODOS];
     int n = fs_listar_hijos(dir, items, MAX_NODOS);
-    cuerpo_len = 0;
-    c_add("<!DOCTYPE html><html lang=\"es\"><head><meta charset=\"utf-8\"><title>ArgosOS: ");
-    c_add_nombre(base_titulo(dir));
-    c_add("</title><style>body{font-family:sans-serif;background:#10243e;color:#eef;margin:2em}"
-          "a{color:#7fd4ff;text-decoration:none}li{margin:.3em 0}small{color:#9ab}</style>"
-          "</head><body><h1>Archivos de ArgosOS en ");
-    c_add_nombre(base_titulo(dir));
-    c_add("</h1><ul>");
+    char t[12];
     /* Enlaces con la ruta completa ("/sitio/index.html"), así funcionan
      * aunque la dirección se haya escrito sin "/" al final */
     static char base[96];
     fs_ruta_de_nodo(dir, base, sizeof(base) - 1);
     int lb = w_len(base);
     if (base[lb - 1] != '/') { base[lb++] = '/'; base[lb] = '\0'; }
+
+    cuerpo_len = 0;
+    c_add("<!DOCTYPE html><html lang=\"es\"><head><meta charset=\"utf-8\"><title>ArgosOS: ");
+    c_add_nombre(base_titulo(dir));
+    c_add("</title><style>body{font-family:sans-serif;background:#10243e;color:#eef;margin:2em}"
+          "a{color:#7fd4ff;text-decoration:none}li{margin:.3em 0}small{color:#9ab}"
+          "#zona{background:#1b3a5f;border:2px dashed #7fd4ff;border-radius:12px;padding:.5em 1.5em;max-width:46em}"
+          "#zona.encima{background:#2a5a8f}button{background:#ffb347;color:#222;border:0;border-radius:8px;"
+          "padding:.7em 1.6em;font-size:1em;cursor:pointer}.bien{color:#8fe388}.mal{color:#ffb0a0}</style>"
+          "</head><body data-carpeta=\"");
+    c_add_nombre(base);
+    c_add("\"><h1>Archivos de ArgosOS en ");
+    c_add_nombre(base_titulo(dir));
+    c_add("</h1>");
+    c_add(pagina_subir);
+    c_add("<div id=\"lista\"><ul>");
     if (dir != -1) {
         static char arriba[96];
         fs_ruta_de_nodo(fs_padre_de_nodo(dir), arriba, sizeof(arriba));
-        c_add("<li><a href=\"");
+        c_add("<li><a href=\"/subir");
         c_add_nombre(arriba);
-        c_add("\">.. (subir)</a></li>");
+        c_add("\">.. (volver a la carpeta anterior)</a></li>");
     }
-    int mostrados = 0;
-    for (int i = 0; i < n; i++) {
-        char t[12];
-        c_add("<li><a href=\"");
+    if (desde < 0 || desde >= n) desde = 0;
+    int i = desde;
+    for (; i < n && cuerpo_len < CUERPO_MAX - 900; i++) {
+        c_add(items[i].tipo == NODO_DIR ? "<li><a href=\"/subir" : "<li><a href=\"");
         c_add_nombre(base);
         c_add_nombre(items[i].nombre);
         if (items[i].tipo == NODO_DIR) c_add("/");
@@ -631,10 +738,21 @@ static void pagina_carpeta(int16_t dir) {
         c_add_nombre(items[i].nombre);
         if (items[i].tipo == NODO_DIR) c_add("/</a></li>");
         else { c_add("</a> <small>("); w_u32_str(items[i].tam, t); c_add(t); c_add(" bytes)</small></li>"); }
-        mostrados++;
     }
-    if (!mostrados) c_add("<li>(carpeta vacía)</li>");
-    c_add("</ul><p><small>Servidor web de ArgosOS: cada archivo puede tener hasta 32 KB.</small></p></body></html>");
+    if (n == 0) c_add("<li>(carpeta vacía)</li>");
+    c_add("</ul>");
+    if (desde > 0 || i < n) {
+        c_add("<p>Del "); w_u32_str((uint32_t)desde + 1u, t); c_add(t);
+        c_add(" al "); w_u32_str((uint32_t)i, t); c_add(t);
+        c_add(" de "); w_u32_str((uint32_t)n, t); c_add(t);
+        if (desde > 0) c_add(" | <a href=\"?desde=0\">Ver los primeros</a>");
+        if (i < n) {
+            c_add(" | <a href=\"?desde="); w_u32_str((uint32_t)i, t); c_add(t);
+            c_add("\">Ver los siguientes</a>");
+        }
+        c_add("</p>");
+    }
+    c_add("</div><p><small>Servidor web de ArgosOS: cada archivo puede tener hasta 32 KB.</small></p></body></html>");
 }
 
 static void anotar(const char *metodo, const char *ruta, int codigo, uint32_t bytes) {
@@ -684,11 +802,19 @@ static void decodificar_ruta(const char *src, int n, char *out, int max) {
 static const char *texto_estado(int codigo) {
     switch (codigo) {
         case 200: return "200 OK";
+        case 201: return "201 Created";
         case 204: return "204 No Content";
         case 301: return "301 Moved Permanently";
+        case 400: return "400 Bad Request";
         case 403: return "403 Forbidden";
         case 404: return "404 Not Found";
         case 405: return "405 Method Not Allowed";
+        case 409: return "409 Conflict";
+        case 411: return "411 Length Required";
+        case 413: return "413 Content Too Large";
+        case 415: return "415 Unsupported Media Type";
+        case 503: return "503 Service Unavailable";
+        case 507: return "507 Insufficient Storage";
         default:  return "500 Internal Server Error";
     }
 }
@@ -704,7 +830,7 @@ static void empaquetar(conexion_t *c, int codigo, const char *mime, const char *
         "\r\nServer: ArgosOS-Modulo11\r\nContent-Type: ", mime,
         "\r\nContent-Length: ", 0,
         "\r\nCache-Control: no-cache\r\n",
-        codigo == 405 ? "Allow: GET, HEAD\r\n" : "",
+        codigo == 405 ? "Allow: GET, HEAD, PUT\r\n" : "",
         codigo == 301 ? "Location: " : "", codigo == 301 ? ubicacion : "", codigo == 301 ? "\r\n" : "",
         "Connection: close\r\n\r\n"
     };
@@ -717,6 +843,36 @@ static void empaquetar(conexion_t *c, int codigo, const char *mime, const char *
     if (!solo_cabecera)
         for (int i = 0; i < n && r < RESP_MAX; i++) c->resp[r++] = datos[i];
     c->resp_len = r;
+}
+
+/* Mejora 16: "/subir" y "/subir/sitio/" muestran siempre la lista de la
+ * carpeta con el botón, aunque tenga index.html. Devuelve la carpeta, o -2
+ * si no es una de esas direcciones (o existe de verdad algo llamado "subir"). */
+static int16_t ruta_de_subir(const char *ruta) {
+    static const char pre[] = "/subir";
+    int k = 0;
+    while (pre[k] && ruta[k] == pre[k]) k++;
+    if (pre[k] || (ruta[k] != '\0' && ruta[k] != '/')) return -2;
+    int16_t id; uint8_t tipo;
+    if (fs_buscar_ruta(pre, &id, &tipo) == 0) return -2;
+    if (fs_buscar_ruta(ruta + k, &id, &tipo) != 0 || tipo != NODO_DIR) return -2;
+    return id;
+}
+
+/* Valor de "?nombre=123" en la dirección pedida (0 si no está) */
+static int numero_en_consulta(const char *url, int n, const char *nombre) {
+    int ln = w_len(nombre), i = 0;
+    while (i < n && url[i] != '?') i++;
+    for (; i + ln + 1 < n; i++) {
+        if (url[i] != '?' && url[i] != '&') continue;
+        int k = 0;
+        while (k < ln && url[i + 1 + k] == nombre[k]) k++;
+        if (k < ln || url[i + 1 + ln] != '=') continue;
+        int v = 0;
+        for (int j = i + ln + 2; j < n && url[j] >= '0' && url[j] <= '9' && v < 100000; j++) v = v * 10 + (url[j] - '0');
+        return v;
+    }
+    return 0;
 }
 
 static void armar_respuesta(conexion_t *c) {
@@ -735,7 +891,7 @@ static void armar_respuesta(conexion_t *c) {
 
     int head = w_igual(metodo, "HEAD");
     if (!w_igual(metodo, "GET") && !head) {
-        pagina_mensaje("405: método no permitido", "El servidor de ArgosOS solo entiende GET y HEAD.", 0);
+        pagina_mensaje("405: método no permitido", "El servidor de ArgosOS solo entiende GET, HEAD y PUT.", 0);
         empaquetar(c, 405, "text/html; charset=utf-8", cuerpo, cuerpo_len, 0);
         anotar(metodo, ruta, 405, (uint32_t)cuerpo_len);
         return;
@@ -747,7 +903,11 @@ static void armar_respuesta(conexion_t *c) {
     int16_t id; uint8_t tipo;
     int codigo = 200;
     const char *mime = "text/html; charset=utf-8";
-    if (fs_buscar_ruta(ruta, &id, &tipo) != 0) {
+    int desde = numero_en_consulta(c->pet + ini, i - ini, "desde");
+    int16_t dir_subir = ruta_de_subir(ruta);                  /* Mejora 16 */
+    if (dir_subir != -2) {
+        pagina_carpeta(dir_subir, desde);
+    } else if (fs_buscar_ruta(ruta, &id, &tipo) != 0) {
         codigo = 404;
         pagina_mensaje("404: no encontrado", "En el disco de ArgosOS no existe", ruta);
     } else {
@@ -774,7 +934,7 @@ static void armar_respuesta(conexion_t *c) {
             if (fs_buscar_ruta(ruta_index, &idx, &t2) == 0 && t2 == NODO_ARCH) {
                 id = idx; tipo = NODO_ARCH;       /* la carpeta tiene index.html */
             } else {
-                pagina_carpeta(id);
+                pagina_carpeta(id, desde);
             }
         }
         if (tipo == NODO_ARCH) {
@@ -821,6 +981,264 @@ static void armar_respuesta(conexion_t *c) {
     }
     empaquetar(c, codigo, mime, cuerpo, cuerpo_len, head);
     anotar(metodo, ruta, codigo, head ? 0u : (uint32_t)cuerpo_len);
+}
+
+/* ======================================================================
+ *  PARTE 5 (Mejora 16): recibir archivos desde Windows
+ *
+ *  Navegador                                   ArgosOS
+ *  PUT /Colegio/nota.txt  +  1200 bytes  --->  C_ABIERTA: lee la cabecera
+ *     (en varios segmentos TCP de ~1400 B)     C_SUBIENDO: junta los bytes
+ *                                              en 'sub_buf' (E/S, Clase 11)
+ *                                              ¿llegaron los 1200? -> pasa el
+ *                                              texto a código VGA y lo guarda
+ *  <---  201 Created  "Guardado..."            en TIC340FS y en el disco
+ *
+ *  El archivo solo se escribe cuando llegó COMPLETO: si la conexión se corta
+ *  a la mitad, en el disco no queda un archivo a medias.
+ * ====================================================================== */
+static uint8_t sub_buf[SUBIDA_MAX];          /* lo que manda el navegador (UTF-8) */
+static char    sub_texto[MAX_ARCHIVO];       /* lo mismo en código VGA, listo para guardar */
+
+static int es_subida(conexion_t *c) {
+    return c->pet_len > 4 && c->pet[0] == 'P' && c->pet[1] == 'U' && c->pet[2] == 'T' && c->pet[3] == ' ';
+}
+
+/* Busca "Content-Length: 1200" en la cabecera. Devuelve -1 si no está. */
+static int32_t largo_del_cuerpo(const char *p, int n) {
+    static const char campo[] = "\ncontent-length:";
+    for (int i = 0; i + 16 < n; i++) {
+        int k = 0;
+        while (campo[k] && w_min(p[i + k]) == campo[k]) k++;
+        if (campo[k]) continue;
+        i += k;
+        while (i < n && p[i] == ' ') i++;
+        if (i >= n || p[i] < '0' || p[i] > '9') return -1;
+        int32_t v = 0;
+        for (; i < n && p[i] >= '0' && p[i] <= '9'; i++) if (v <= SUBIDA_TOPE) v = v * 10 + (p[i] - '0');
+        return v;
+    }
+    return -1;
+}
+
+static void subida_responder(conexion_t *c, int codigo, const char *texto) {
+    static char ruta[256];
+    int ini = 4, fin = 4;
+    while (fin < c->pet_len && c->pet[fin] != ' ' && c->pet[fin] != '\r') fin++;
+    decodificar_ruta(c->pet + ini, fin - ini, ruta, sizeof(ruta));
+    empaquetar(c, codigo, "text/plain; charset=utf-8", texto, w_len(texto), 0);
+    anotar("PUT", ruta, codigo, (uint32_t)w_len(texto));
+    if (subida_de == c) subida_de = 0;
+}
+
+/* Llegó la cabecera del PUT. Sus primeros datos pueden venir pegados. */
+static void subida_empezar(conexion_t *c) {
+    int h = 4;
+    while (h < c->pet_len && !(c->pet[h - 4] == '\r' && c->pet[h - 3] == '\n' &&
+                               c->pet[h - 2] == '\r' && c->pet[h - 1] == '\n')) h++;
+    int32_t largo = largo_del_cuerpo(c->pet, h);
+    c->sub_total = c->sub_llegaron = 0;
+    c->estado = C_SUBIENDO;
+    /* Con sub_total = 0 se pasa directo a responder, sin esperar el cuerpo */
+    if (largo < 0 || largo > SUBIDA_TOPE) return;
+    c->sub_total = (uint32_t)largo;
+    if (!subida_de) subida_de = c;           /* si otra subida usa el búfer, esta recibirá un 503 */
+    subida_datos(c, (const uint8_t *)c->pet + h, c->pet_len - h);
+}
+
+static void subida_datos(conexion_t *c, const uint8_t *d, int n) {
+    for (int i = 0; i < n && c->sub_llegaron < c->sub_total; i++) {
+        if (subida_de == c && c->sub_llegaron < SUBIDA_MAX) sub_buf[c->sub_llegaron] = d[i];
+        c->sub_llegaron++;                   /* lo que no cabe se cuenta y se descarta */
+    }
+}
+
+/* ---------- Texto de Windows -> código VGA de ArgosOS ---------- */
+
+/* Lee un símbolo UTF-8 de p. Devuelve cuántos bytes ocupa, o 0 si no es válido. */
+static int leer_utf8(const uint8_t *p, int n, uint32_t *cp) {
+    int k = (p[0] >= 0xF0 && p[0] < 0xF5) ? 4 : (p[0] >= 0xE0 && p[0] < 0xF0) ? 3 : (p[0] >= 0xC2 && p[0] < 0xE0) ? 2 : 0;
+    if (k == 0 || k > n) return 0;
+    *cp = p[0] & (0xFF >> (k + 1));
+    for (int i = 1; i < k; i++) {
+        if ((p[i] & 0xC0) != 0x80) return 0;
+        *cp = (*cp << 6) | (p[i] & 0x3F);
+    }
+    return k;
+}
+
+static int es_utf8(const uint8_t *p, int n) {
+    uint32_t cp;
+    for (int i = 0; i < n; ) {
+        int k = p[i] < 0x80 ? 1 : leer_utf8(p + i, n - i, &cp);
+        if (k == 0) return 0;
+        i += k;
+    }
+    return 1;
+}
+
+/* Los símbolos que ArgosOS no tiene (emojis, comillas “ ”...) se escriben
+ * con el código de cada lenguaje, así la página se ve igual en Windows:
+ *   HTML: &#128512;     JavaScript: \uD83D\uDE00     CSS: \1F600         */
+enum { T_TEXTO, T_HTML, T_JS, T_CSS };
+
+static int poner_hex(char *out, uint32_t v, int digitos) {
+    for (int i = 0; i < digitos; i++) out[i] = "0123456789ABCDEF"[(v >> ((digitos - 1 - i) * 4)) & 0xF];
+    return digitos;
+}
+
+static int escapar(uint32_t cp, int tipo, char *out) {
+    int o = 0;
+    if (tipo == T_HTML) {
+        out[o++] = '&'; out[o++] = '#';
+        w_u32_str(cp, out + o);
+        o += w_len(out + o);
+        out[o++] = ';';
+    } else if (tipo == T_CSS) {
+        out[o++] = '\\'; o += poner_hex(out + o, cp, 6);     /* con 6 dígitos no hace falta separador */
+    } else if (cp > 0xFFFF) {                               /* JS: par sustituto */
+        cp -= 0x10000;
+        out[o++] = '\\'; out[o++] = 'u'; o += poner_hex(out + o, 0xD800 + (cp >> 10), 4);
+        out[o++] = '\\'; out[o++] = 'u'; o += poner_hex(out + o, 0xDC00 + (cp & 0x3FF), 4);
+    } else {
+        out[o++] = '\\'; out[o++] = 'u'; o += poner_hex(out + o, cp, 4);
+    }
+    return o;
+}
+
+/* ¿En p empieza la etiqueta 'et'? ("<script", "</style"...) */
+static int etiqueta(const uint8_t *p, int n, const char *et) {
+    int k = 0;
+    while (et[k] && k < n && w_min((char)p[k]) == et[k]) k++;
+    return et[k] == '\0';
+}
+
+/* Pasa 'n' bytes de sub_buf a sub_texto. Devuelve el largo, -1 si no es
+ * texto (una imagen, un .docx...) o -2 si no cabe en 32 KB. */
+static int subida_a_vga(int n, int tipo, int *perdidos) {
+    const uint8_t *p = sub_buf;
+    int utf8 = es_utf8(p, n), i = 0, o = 0, dentro = tipo;
+    if (n >= 3 && p[0] == 0xEF && p[1] == 0xBB && p[2] == 0xBF) i = 3;     /* marca BOM del Bloc de notas */
+    *perdidos = 0;
+    while (i < n) {
+        char sal[16];
+        int k = 0, usa = 1;
+        uint32_t cp = p[i];
+        if (cp >= 0x80) {
+            /* Si no es UTF-8 es ANSI (Windows-1252): 1 byte = 1 símbolo */
+            if (utf8) usa = leer_utf8(p + i, n - i, &cp);
+            else if (cp == 0x93 || cp == 0x94) cp = '"';
+            else if (cp == 0x91 || cp == 0x92) cp = '\'';
+            else if (cp == 0x96 || cp == 0x97) cp = '-';
+            else if (cp < 0xA0) cp = 0xFFFD;
+        }
+        if (tipo == T_HTML && cp == '<') {            /* un .html lleva CSS y JS dentro */
+            if (etiqueta(p + i, n - i, "<script")) dentro = T_JS;
+            else if (etiqueta(p + i, n - i, "<style")) dentro = T_CSS;
+            else if (etiqueta(p + i, n - i, "</script") || etiqueta(p + i, n - i, "</style")) dentro = T_HTML;
+        }
+        if (cp == '\t') { sal[k++] = ' '; sal[k++] = ' '; }              /* como la tecla Tab del editor */
+        else if (cp == '\r') { if (i + 1 >= n || p[i + 1] != '\n') sal[k++] = '\n'; }   /* Windows usa \r\n */
+        else if (cp == '\n' || (cp >= 32 && cp < 127)) sal[k++] = (char)cp;
+        else if (cp < 128) return -1;                                   /* byte de control: no es texto */
+        else {
+            int t = TABLA_N;
+            if (cp >= 0xC0 && cp <= 0xFF) { for (t = 0; t < TABLA_N && !(tabla_u8a[t] == 0xC3 && tabla_u8b[t] == cp - 0x40); t++) { } }
+            else if (cp >= 0xA0 && cp < 0xC0) { for (t = 0; t < TABLA_N && !(tabla_u8a[t] == 0xC2 && tabla_u8b[t] == cp); t++) { } }
+            if (t < TABLA_N) sal[k++] = (char)tabla_vga[t];
+            else if (cp == 0xFEFF || cp == 0xFE0F || cp == 0x200B) { }  /* invisibles */
+            else if (dentro != T_TEXTO) k = escapar(cp, dentro, sal);
+            else if (cp == 0xA0) sal[k++] = ' ';
+            else if (cp == 0x2018 || cp == 0x2019) sal[k++] = '\'';
+            else if (cp == 0x201C || cp == 0x201D || cp == 0xAB || cp == 0xBB) sal[k++] = '"';
+            else if (cp >= 0x2010 && cp <= 0x2015) sal[k++] = '-';
+            else if (cp == 0x2022) sal[k++] = '*';
+            else if (cp == 0x2026) { sal[k++] = '.'; sal[k++] = '.'; sal[k++] = '.'; }
+            else { sal[k++] = '?'; (*perdidos)++; }
+        }
+        if (o + k > MAX_ARCHIVO - 1) return -2;
+        for (int j = 0; j < k; j++) sub_texto[o++] = sal[j];
+        i += usa;
+    }
+    sub_texto[o] = '\0';
+    return o;
+}
+
+/* Ya llegó todo el archivo: revisarlo, convertirlo, guardarlo y contestar */
+static void subida_terminar(conexion_t *c) {
+    static char ruta[256], msg[160];
+    int fin = 4;
+    while (fin < c->pet_len && c->pet[fin] != ' ' && c->pet[fin] != '\r') fin++;
+    int reemplazar = numero_en_consulta(c->pet + 4, fin - 4, "reemplazar");
+    decodificar_ruta(c->pet + 4, fin - 4, ruta, sizeof(ruta));
+
+    if (subida_de != c) {
+        int32_t largo = largo_del_cuerpo(c->pet, c->pet_len);
+        if (largo < 0) subida_responder(c, 411, "Falta el tamaño del archivo");
+        else if (largo > SUBIDA_TOPE) subida_responder(c, 413, "El archivo pasa de 32 KB");
+        else subida_responder(c, 503, "ArgosOS está recibiendo otro archivo, intenta de nuevo");
+        return;
+    }
+    /* 1) ¿Quien está usando ArgosOS puede escribir? (mismos permisos que en la consola) */
+    if (!kernel_sesion_abierta()) { subida_responder(c, 403, "Primero inicia sesión en ArgosOS"); return; }
+    if (fs_get_rol() == ROL_INVITADO) {
+        audit_registrar(LOG_ALERT, kernel_usuario_corto(), "DENEGADO", "Invitado: subida desde el navegador");
+        subida_responder(c, 403, "En ArgosOS está abierto el Modo Invitado (solo lectura)");
+        return;
+    }
+    /* 2) ¿Dónde va? Separar "/Colegio/" y "nota.txt" */
+    char *nombre = ruta;
+    for (char *q = ruta; *q; q++) if (*q == '/') nombre = q + 1;
+    static char carpeta[256];
+    w_cpy(carpeta, ruta, (int)(nombre - ruta) + 1);
+    int nombre_mal = (!nombre[0] || w_len(nombre) >= MAX_NOMBRE);
+    for (char *q = nombre; *q; q++) if (*q == ' ' || (uint8_t)*q < 32) nombre_mal = 1;
+    if (nombre_mal) { subida_responder(c, 400, "Nombre no válido (de 1 a 32 letras, sin espacios)"); return; }
+    int16_t dir, id; uint8_t tipo;
+    if (fs_buscar_ruta(carpeta, &dir, &tipo) != 0 || tipo != NODO_DIR) {
+        subida_responder(c, 404, "Esa carpeta ya no existe en ArgosOS");
+        return;
+    }
+    if (fs_es_papelera_o_dentro(dir)) { subida_responder(c, 403, "No se puede subir a la Papelera"); return; }
+    if (dir == -1 && w_igual(nombre, "usuarios.txt")) {
+        subida_responder(c, 403, "Es un archivo del sistema (las cuentas), no se reemplaza");
+        return;
+    }
+    int existe = (fs_buscar_ruta(ruta, &id, &tipo) == 0);
+    if (existe && tipo == NODO_DIR) { subida_responder(c, 403, "Ya hay una carpeta con ese nombre"); return; }
+    if (existe && !reemplazar) { subida_responder(c, 409, "Ya existe un archivo con ese nombre"); return; }
+
+    /* 3) Convertir el texto */
+    if (c->sub_total > SUBIDA_MAX) { subida_responder(c, 413, "El archivo pasa de 32 KB"); return; }
+    int tt = (termina_en(nombre, ".html") || termina_en(nombre, ".htm") || termina_en(nombre, ".svg")) ? T_HTML :
+             (termina_en(nombre, ".js") || termina_en(nombre, ".json")) ? T_JS :
+             termina_en(nombre, ".css") ? T_CSS : T_TEXTO;
+    int perdidos = 0;
+    int n = subida_a_vga((int)c->sub_total, tt, &perdidos);
+    if (n == -1) { subida_responder(c, 415, "No es un archivo de texto (ArgosOS no guarda imágenes, Word ni PDF)"); return; }
+    if (n == -2) { subida_responder(c, 413, "El archivo pasa de 32 KB"); return; }
+
+    /* 4) Guardar en TIC340FS y enseguida en el disco */
+    const char *err = 0;
+    if (fs_guardar_en_dir(dir, nombre, sub_texto, &err) != 0) {
+        subida_responder(c, 507, err ? err : "No se pudo guardar");
+        return;
+    }
+    audit_registrar(LOG_OK, kernel_usuario_corto(), "SUBIDA", nombre);
+    int en_disco = (fs_save_silencioso(&err) == 0);
+    w_cpy(msg, en_disco ? "guardado en ArgosOS" : "guardado solo en la memoria de ArgosOS (sin disco)", sizeof(msg));
+    if (perdidos) {
+        int l = w_len(msg);
+        w_cpy(msg + l, " (", (int)sizeof(msg) - l);
+        w_u32_str((uint32_t)perdidos, msg + w_len(msg));
+        l = w_len(msg);
+        w_cpy(msg + l, perdidos == 1 ? " símbolo que ArgosOS no tiene quedó como ?)"
+                                     : " símbolos que ArgosOS no tiene quedaron como ?)", (int)sizeof(msg) - l);
+    }
+    subida_responder(c, existe ? 200 : 201, msg);
+
+    /* 5) Avisar arriba en la pantalla, esté donde esté el usuario */
+    recordatorio_avisar_de("RECIBIDO DE WINDOWS", nombre);
 }
 
 /* ======================================================================
@@ -1006,9 +1424,9 @@ static void dibujar(const char *aviso) {
         kvga_texto_en(x, 6, kcol_caja(), r);
         x += w_len(r) + 3;
     }
-    kvga_texto_en(3, 7, kcol_caja_ten(), "Lista de todos los archivos: ");
-    linea_url(linea, sizeof(linea), "/");
-    kvga_texto_en(32, 7, kcol_caja(), linea);
+    kvga_texto_en(3, 7, kcol_caja_ten(), "Ver la lista y SUBIR archivos: ");
+    linea_url(linea, sizeof(linea), "/subir");
+    kvga_texto_en(34, 7, kcol_caja(), linea);
 
     /* Datos técnicos */
     w_cpy(linea, "IP de ArgosOS: ", sizeof(linea));
@@ -1245,6 +1663,7 @@ void servidor_web_cmd(const char *args) {
         kset_color(0x0A); kprint("Servidor web en segundo plano (PID "); kprint_dec(pid_servidor); kprint(").\n");
         kset_color(0x07);
         kprint("En Windows abre: http://localhost:47880/   |   ver: servidor estado, ps\n");
+        kprint("Para pasar archivos de Windows a ArgosOS: http://localhost:47880/subir\n");
         kprint("Puedes seguir usando ArgosOS. Para apagarlo: servidor detener\n");
         return;
     }
@@ -1284,6 +1703,7 @@ void servidor_web_cmd(const char *args) {
         kprint("     servidor detener    lo apaga\n");
         kprint("     servidor ejemplo    crea Prueba.html, estilos.css y script.js\n");
         kprint("En Windows abre: http://localhost:47880/Prueba.html\n");
+        kprint("Subir archivos desde Windows: http://localhost:47880/subir\n");
         return;
     }
     ejecutar_servidor();

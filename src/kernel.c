@@ -848,7 +848,7 @@ static void cmd_sysinfo(void) {
 
     cursor_pos(X, 11);
     kset_color(COLOR_CELESTE); kprint("TIC340FS   : ");
-    kset_color(0x0F); kprint_dec((uint32_t)usados); kprint("/" MAX_NODOS_TXT " nodos (32KB/arch)");
+    kset_color(0x0F); kprint_dec((uint32_t)usados); kprint("/" MAX_NODOS_TXT " nodos");
     kset_color(0x07); kprint(" ("); kprint_dec((uint32_t)archs); kprint(" arch, ");
     kprint_dec((uint32_t)dirs); kprint(" dir, "); kprint_dec(bytes_fs); kprint(" B)");
 
@@ -1352,8 +1352,15 @@ static int pantalla_crear_usuario(void) {
 /* Mejora 13: después de cada inicio de sesión, si es la primera vez de
  * ese usuario, se muestra el tutorial de bienvenida. */
 static void pantalla_login_real(void);
+/* Mejora 16: el servidor web no acepta archivos mientras se muestra el
+ * inicio de sesión (todavía no se sabe quién va a entrar). */
+static int sesion_abierta = 0;
+int kernel_sesion_abierta(void) { return sesion_abierta; }
+
 static void pantalla_login(void) {
+    sesion_abierta = 0;
     pantalla_login_real();
+    sesion_abierta = 1;
     tutorial_si_primera_vez(usuario_activo, usuarios[usuario_activo].nombre_completo);
 }
 

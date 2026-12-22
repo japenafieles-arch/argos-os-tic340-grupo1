@@ -76,8 +76,18 @@ static volatile int aviso_ext_pend = 0;      /* 1 = hay que mostrarlo */
 static volatile int aviso_ext_consola = 0;   /* 1 = falta repetirlo en la consola */
 static volatile int aviso_es_ext = 0;        /* el aviso en pantalla es externo */
 
+static const char  *aviso_ext_de = "DESCARGAS";
+
 void recordatorio_avisar(const char *texto) {
+    recordatorio_avisar_de("DESCARGAS", texto);
+}
+
+/* Mejora 16: lo mismo, pero diciendo quién avisa (el servidor web). El texto
+ * va en código VGA: se copia tal cual a la pantalla desde la IRQ0. */
+void recordatorio_avisar_de(const char *quien, const char *texto) {
     int i = 0;
+    aviso_ext_pend = 0;
+    aviso_ext_de = quien;
     while (texto && texto[i] && i < (int)sizeof(aviso_ext) - 1) { aviso_ext[i] = texto[i]; i++; }
     aviso_ext[i] = '\0';
     aviso_ext_consola = 1;
@@ -89,9 +99,11 @@ static void dibujar_aviso(int parpadeo) {
     uint8_t color = parpadeo ? 0x4F : 0xE0;   /* blanco/rojo o negro/amarillo */
     const char *ini = " RECORDATORIO: ";
     const char *t = (aviso_idx >= 0) ? recs[aviso_idx].texto : "";
-    if (aviso_es_ext) { color = parpadeo ? 0x2F : 0xA0; ini = " DESCARGAS: "; t = aviso_ext; }
+    if (aviso_es_ext) { color = parpadeo ? 0x2F : 0xA0; ini = aviso_ext_de; t = aviso_ext; }
     int x = 0;
+    if (aviso_es_ext) vga[x++] = (uint16_t)((color << 8) | ' ');
     for (int i = 0; ini[i] && x < BARRA_ANCHO; i++) vga[x++] = (uint16_t)((color << 8) | (uint8_t)ini[i]);
+    if (aviso_es_ext) { vga[x++] = (uint16_t)((color << 8) | ':'); vga[x++] = (uint16_t)((color << 8) | ' '); }
     for (int i = 0; t[i] && x < BARRA_ANCHO; i++) vga[x++] = (uint16_t)((color << 8) | (uint8_t)t[i]);
     while (x < BARRA_ANCHO) vga[x++] = (uint16_t)((color << 8) | ' ');
 }
@@ -148,7 +160,7 @@ void recordatorio_tick_segundo(uint32_t ahora) {
 void recordatorio_mostrar_pendientes(void) {
     if (aviso_ext_consola) {                         /* Mejora 9 */
         aviso_ext_consola = 0;
-        kset_color(0x0A); kprint("[Descargas] ");
+        kset_color(0x0A); kprint("["); kprint(aviso_ext_de); kprint("] ");
         kset_color(0x0F); kprint(aviso_ext); kputc('\n');
         kset_color(0x07);
     }
